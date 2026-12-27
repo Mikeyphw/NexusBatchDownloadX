@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name        Nexus Batch Download X
 // @description Batch-download Nexus mods from listings, search results, profiles and collections. Tick mods to build a list, then save them into a folder (one per mod, with pictures and a searchable page), as one zip, through your browser, or to your mod manager. Warns about missing requirements. Includes Nexus No Wait ++ for single mod pages.
-// @version     2.6.0.1
+// @version     2.6.0.7
 // @namespace   https://github.com/Mikeyphw/NexusBatchDownloadX
 // @author      Batch features: generated companion · No Wait++ module: Torkelicious (https://github.com/torkelicious/nexus-no-wait-pp)
 // @license     GPL-3.0-or-later
@@ -33,6 +33,522 @@
 // @downloadURL none
 // @updateURL   none
 // ==/UserScript==
+;(function () {
+'use strict'
+/*
+ * NexusBatchDownloadX USF02–08 transport, registration and native download orchestration, modified 2026-12-26.
+ * GPL-3.0-or-later. No interaction with upstream download logic.
+ */
+const CINDERBOX_USF = (function () {
+  'use strict'
+  const BASE = 'http://127.0.0.1:38473/'
+  const BATCH_KEY = 'CinderboxUSF03PendingManifestV1'
+  const RUN_KEY = 'CinderboxUSF06ActiveManifestV1'
+  const BATCH_PROTOCOL = 'cb-usf3'
+  const GAME = 'stardewvalley'
+  const MAX = 500, PAGE = 20
+  const KEY = 'CinderboxUSF02ProbeSessionV1'
+  const PROTOCOL = 'cb-usf2'
+  const GRANT = 'CinderboxUSF09RememberedBrowserV1'
+  let renewing = null, generation = 0
+  const validSecret = x => typeof x === 'string' && /^[A-Za-z0-9_-]{43}$/.test(x)
+  const remembered = () => validSecret(GM_getValue(GRANT,null))
+  let busy = false
+  let stopRequested = false, orchestrating = false, managing = false
+  const fail = msg => { throw new Error(msg) }
+  const nonce = () => Array.from(crypto.getRandomValues(new Uint8Array(16)),
+    n => n.toString(16).padStart(2, '0')).join('')
+  function request(route, method, headers = {}) {
+    return new Promise((resolve, reject) => {
+      const url = BASE + ((route.startsWith("usf3/") || route.startsWith("usf4/") || route.startsWith("usf6/")) ? route : "usf2/" + route)
+      GM_xmlhttpRequest({
+        url, method, headers, anonymous: true, redirect: 'error', timeout: 5000,
+        onload: r => {
+          if (r.finalUrl !== url) return reject(new Error('Unexpected endpoint'))
+          if (r.status !== 200) return reject(new Error('Local HTTP ' + Number(r.status)))
+          if (typeof r.responseText !== 'string' || r.responseText.length > (route.startsWith("usf6/") ? 8192 : 1024))
+            return reject(new Error('Invalid response'))
+          try { resolve(JSON.parse(r.responseText)) }
+          catch (_) { reject(new Error('Invalid response')) }
+        },
+        onerror: () => reject(new Error('Local connection failed')),
+        ontimeout: () => reject(new Error('Local connection timed out')),
+        onabort: () => reject(new Error('Local connection aborted'))
+      })
+    })
+  }
+  function session() {
+    const s = GM_getValue(KEY, null)
+    if (!s || typeof s.token !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(s.token)
+        || !Number.isSafeInteger(s.expires) || s.expires <= Date.now()
+        || s.expires > Date.now() + 600000) {
+      GM_deleteValue(KEY)
+      fail('No live session; start a fresh test in Cinderbox')
+    }
+    return s
+  }
+  function saveToken(r) {
+    if (r.protocol !== PROTOCOL || !validSecret(r.token) || !Number.isSafeInteger(r.ttl_ms) ||
+        r.ttl_ms <= 0 || r.ttl_ms > 600000) fail('Invalid pairing response')
+    GM_setValue(KEY, { token:r.token, expires:Date.now()+r.ttl_ms })
+  }
+  async function reconnect() {
+    if (!remembered()) return session()
+    if (!renewing) {
+      const grant = GM_getValue(GRANT,null), epoch = generation
+      renewing = (async () => {
+        const hello = await request('reconnect-hello','GET')
+        if (hello.protocol !== PROTOCOL || !/^[A-Za-z0-9_-]{32}$/.test(hello.challenge)) fail('Unexpected local service')
+        // The durable grant never travels over loopback after enrollment.
+        const encoder = new TextEncoder()
+        const hash = await crypto.subtle.digest('SHA-256',encoder.encode(grant))
+        const key = await crypto.subtle.importKey('raw',hash,{name:'HMAC',hash:'SHA-256'},false,['sign'])
+        const bytes = new Uint8Array(await crypto.subtle.sign('HMAC',key,encoder.encode('cb-usf09-reconnect:'+hello.challenge)))
+        const proof = btoa(String.fromCharCode(...bytes)).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'')
+        const r = await request('reconnect','POST',{'X-CB-Challenge':hello.challenge,'X-CB-Proof':proof})
+        if (epoch !== generation || GM_getValue(GRANT,null) !== grant) fail('Connection revoked')
+        saveToken(r)
+        return session()
+      })().finally(()=>{ renewing=null })
+    }
+    return renewing
+  }
+  async function liveSession() {
+    try { return session() } catch (e) { if (!remembered()) throw e; return reconnect() }
+  }
+  async function authorized(route, method, extra = {}, retry = true) {
+    const s = await liveSession(), n = nonce()
+    try {
+      const r = await request(route, method, { ...extra, Authorization: 'Bearer ' + s.token, 'X-CB-Nonce': n })
+      if (route === 'ping' && (r.protocol !== PROTOCOL || r.nonce !== n ||
+          !Number.isSafeInteger(r.pings) || r.pings < 1 || r.pings > 64)) fail('Invalid proof')
+      if (route === 'revoke' && r.revoked !== true) fail('Revocation not confirmed')
+      return r
+    } catch (e) {
+      if (e.message === 'Local HTTP 401') {
+        if (GM_getValue(KEY, null)?.token === s.token) GM_deleteValue(KEY)
+        // Explicit authentication refusal precedes dispatch. Never retry a timeout or unknown outcome.
+        if (retry && remembered()) return authorized(route,method,extra,false)
+      }
+      throw e
+    }
+  }
+  async function pair(code) {
+    if (typeof code !== 'string' || !/^[0-9]{9}$/.test(code)) fail('Code must be exactly 9 digits')
+    const hello = await request('hello', 'GET')
+    if (hello.protocol !== PROTOCOL || typeof hello.challenge !== 'string' ||
+        !/^[A-Za-z0-9_-]{32}$/.test(hello.challenge)) fail('Unexpected local service')
+    const r = await request('pair', 'POST', { 'X-CB-Code': code, 'X-CB-Challenge': hello.challenge })
+    if (hello.remembered === true && !validSecret(r.grant)) fail('Invalid pairing response')
+    saveToken(r)
+    if (hello.remembered === true) GM_setValue(GRANT,r.grant)
+    else GM_deleteValue(GRANT)
+    return authorized('ping', 'GET')
+  }
+  function validateItems(items) {
+    if (!Array.isArray(items) || items.length < 1 || items.length > MAX ||
+        !items.every(x => typeof x === 'string' && /^[1-9][0-9]{0,11}:[1-9][0-9]{0,11}$/.test(x)) ||
+        new Set(items).size !== items.length) fail('Invalid Stardew Valley batch (1–500 unique exact files)')
+    return items
+  }
+  async function manifest(items) {
+    validateItems(items)
+    const bytes = new TextEncoder().encode(BATCH_PROTOCOL + '\n' + GAME + '\n' + items.join('\n') + '\n')
+    const hash = await crypto.subtle.digest('SHA-256', bytes)
+    return { id: Array.from(new Uint8Array(hash), n => n.toString(16).padStart(2,'0')).join(''), items: [...items] }
+  }
+  function selection(entries) {
+    if (!Array.isArray(entries) || entries.some(e => e?.mod?.gameDomain !== GAME)) fail('Only a Stardew Valley list can be registered')
+    return validateItems(entries.map(e => String(e.mod.modId) + ':' + String(e?.file?.id)))
+  }
+  async function batchRequest(m, route, method, extra = {}) {
+    const r = await authorized('usf3/' + route, method, { 'X-CB-Batch': m.id, ...extra })
+    if (!r || r.protocol !== BATCH_PROTOCOL || r.game !== GAME || r.batch !== m.id ||
+        r.total !== m.items.length || !Number.isInteger(r.received) || r.received < 0 || r.received > r.total ||
+        !Number.isInteger(r.offset) || r.offset < 0 || r.offset > r.received ||
+        typeof r.items !== 'string' || !['STAGING','REGISTERED'].includes(r.state) ||
+        (r.state === 'REGISTERED' && r.received !== r.total)) fail('Invalid batch acknowledgement')
+    return r
+  }
+  async function register(m) {
+    await liveSession()
+    const initial = await batchRequest(m, 'begin', 'POST', { 'X-CB-Total': String(m.items.length) })
+    if (initial.offset !== 0 || initial.items !== '') fail('Invalid batch acknowledgement')
+    // Authenticate any previously accepted prefix before resuming. No implicit downloads.
+    for (let offset = 0; offset < initial.received; offset += PAGE) {
+      const ack = await batchRequest(m, 'status', 'GET', { 'X-CB-Offset': String(offset) })
+      const expected = m.items.slice(offset, Math.min(offset + PAGE, ack.received)).join(',')
+      if (ack.offset !== offset || ack.received < initial.received || ack.items !== expected)
+        fail('Invalid batch acknowledgement')
+    }
+    for (let offset = initial.received; offset < m.items.length; offset += PAGE) {
+      const page = m.items.slice(offset, offset + PAGE)
+      const ack = await batchRequest(m, 'page', 'POST', { 'X-CB-Offset': String(offset), 'X-CB-Items': page.join(',') })
+      if (ack.offset !== offset || ack.items !== page.join(',') || ack.received < offset + page.length)
+        fail('Invalid batch acknowledgement')
+    }
+    const receipt = await batchRequest(m, 'commit', 'POST')
+    if (receipt.state !== 'REGISTERED' || receipt.received !== m.items.length ||
+        receipt.offset !== 0 || receipt.items !== '') fail('Invalid batch acknowledgement')
+    if (GM_getValue(BATCH_KEY, null)?.id === m.id) GM_deleteValue(BATCH_KEY)
+    return receipt
+  }
+  async function registerSelection(entries) {
+    const m = await manifest(selection(entries))
+    const pending = GM_getValue(BATCH_KEY, null)
+    if (pending && pending.id !== m.id) fail('Another batch is pending; resume it first')
+    await liveSession()
+    GM_setValue(BATCH_KEY, m)
+    if (GM_getValue(BATCH_KEY, null)?.id !== m.id) fail('Another batch is pending; resume it first')
+    return register(m)
+  }
+  async function resumeBatch() {
+    const pending = GM_getValue(BATCH_KEY, null)
+    if (!pending) fail('No pending batch')
+    const m = await manifest(pending.items)
+    if (m.id !== pending.id) fail('Invalid saved batch')
+    return register(m)
+  }
+  const receiptText = r => 'Cinderbox registered ' + r.received + '/' + r.total +
+    ' files. Batch ' + r.batch.slice(0,12) + '… . No download or installation started.'
+  const delay = ms => new Promise(resolve => setTimeout(resolve, ms))
+  async function orchestrationRequest(m, route, method, extra = {}) {
+    const r = await authorized('usf4/' + route, method, { 'X-CB-Batch': m.id, ...extra })
+    if (!r || r.protocol !== 'cb-usf4' || r.batch !== m.id || r.total !== m.items.length ||
+        !['READY','CLAIM','WAIT','DONE','BLOCKED'].includes(r.state) ||
+        !['active','complete','review','blocked'].every(k => Number.isInteger(r[k]) && r[k]>=0 && r[k]<=r.total) ||
+        r.active+r.complete+r.review+r.blocked+(r.cancelled??0)+(r.held??0)>r.total ||
+        !['cancelled','held'].every(k=>r[k]===undefined||(Number.isInteger(r[k])&&r[k]>=0&&r[k]<=r.total)) ||
+        !Number.isInteger(r.wait_ms) || r.wait_ms<0 || r.wait_ms>30000 ||
+        (r.state==='CLAIM' ? (!Number.isInteger(r.index)||r.index<0||r.index>=r.total||
+          r.item!==m.items[r.index]||typeof r.claim!=='string'||!/^[A-Za-z0-9_-]{32}$/.test(r.claim))
+          : (r.index!==-1||r.item!==''||r.claim!==''))) fail('Invalid orchestration acknowledgement')
+    return r
+  }
+  function exactLink(raw,item) {
+    if (typeof raw!=='string'||raw.length>2048||!/^nxm:\/\//.test(raw)||!/^[!-~]+$/.test(raw)) return false
+    try {
+      const url=new URL(raw), [mod,file]=item.split(':')
+      return url.protocol==='nxm:' && url.hostname==='stardewvalley' && !url.username && !url.password &&
+        !url.port && !url.hash && url.pathname==='/mods/'+mod+'/files/'+file &&
+        url.searchParams.getAll('key').length===1 && !!url.searchParams.get('key') &&
+        url.searchParams.getAll('expires').length===1 && /^\d{1,12}$/.test(url.searchParams.get('expires')) &&
+        Number(url.searchParams.get('expires'))>Date.now()/1000
+    } catch (_) { return false }
+  }
+  async function startDownloads(entries, resolveLink, slots, onProgress = () => {}) {
+    const m=await manifest(selection(entries))
+    if(typeof resolveLink!=='function') fail('Resolver unavailable')
+    if(!/^[1-4]$/.test(String(slots))) fail('Choose 1–4 native jobs')
+    if(orchestrating) fail('A Cinderbox run is already active')
+    stopRequested=false;orchestrating=true
+    try {
+      const initial=await orchestrationRequest(m,'start','POST',{'X-CB-Slots':String(slots)})
+      if(initial.state!=='READY') fail('Invalid orchestration acknowledgement')
+      GM_setValue(RUN_KEY,m)
+      const report = r => { try { onProgress({batch:r.batch,state:r.state,total:r.total,active:r.active,
+        review:r.review,complete:r.complete,blocked:r.blocked,cancelled:r.cancelled??0,held:r.held??0}) } catch (_) {} }
+      report(initial)
+      let last=initial
+      while(!stopRequested) {
+        last=await orchestrationRequest(m,'next','POST')
+        report(last)
+        if(last.state==='DONE'||last.state==='BLOCKED') return last
+        if(last.state==='WAIT') { await delay(Math.max(1000,last.wait_ms));continue }
+        if(last.state!=='CLAIM') fail('Invalid orchestration acknowledgement')
+        const headers={'X-CB-Claim':last.claim,'X-CB-Index':String(last.index)}
+        const release=async()=>{try{await orchestrationRequest(m,'release','POST',headers)}catch(_){/* bounded lease expires; never replay a handoff */}}
+        if(stopRequested) {await release();break}
+        // Only a native claim is authority to ask the existing resolver for this exact file.
+        // No direct file URL, API key, cookies or bulk credential cache is used.
+        let res
+        try { res=await resolveLink(entries[last.index]) } catch (_) { res={error:'network'} }
+        if(stopRequested) {await release();break}
+        try {
+        if(!exactLink(res?.url,last.item)) {
+          const reason=res?.error==='rate-limited' ? 'RATE_LIMITED'
+            : ['cloudflare-challenge','http-401','http-403'].includes(res?.error) ? 'AUTH_REQUIRED'
+            : res?.error==='no-nxm' ? 'NO_NXM' : 'RETRY'
+          last=await orchestrationRequest(m,'fail','POST',{...headers,'X-CB-Reason':reason})
+        } else {
+          const raw=res.url
+          last=await orchestrationRequest(m,'submit','POST',{...headers,'X-CB-Link-A':raw.slice(0,700),
+            'X-CB-Link-B':raw.slice(700,1400),'X-CB-Link-C':raw.slice(1400)})
+        }
+        } catch (e) {
+          if (e.message !== 'Local HTTP 409') throw e
+          // Native control or lease expiry invalidated this claim before allocation. Discard link.
+        }
+        report(last)
+        // The original list and download history remain untouched. Wait between fresh provider requests.
+        await delay(2500)
+      }
+      return {...last,state:'STOPPED'}
+    } finally {orchestrating=false}
+  }
+  async function currentManifest() {
+    const saved=GM_getValue(RUN_KEY,null)
+    if(!saved) fail('No active batch snapshot; start the registered batch first')
+    const m=await manifest(saved.items)
+    if(m.id!==saved.id) fail('Invalid saved batch')
+    return m
+  }
+  async function managementRequest(m,offset,action=null,index=null,revision=null) {
+    const headers={'X-CB-Batch':m.id,'X-CB-Offset':String(offset)}
+    if(action!==null) Object.assign(headers,{'X-CB-Action':action,'X-CB-Index':String(index),'X-CB-Revision':String(revision)})
+    const r=await authorized(action===null?'usf6/status':'usf6/control',action===null?'GET':'POST',headers)
+    const safeInt=(n,max=Number.MAX_SAFE_INTEGER)=>Number.isSafeInteger(n)&&n>=0&&n<=max
+    const reasons=['AWAITING_LINK','RETRY_DELAY','RATE_LIMITED','AUTH_REQUIRED','NO_NXM','ADMISSION_BUSY','DUPLICATE','ADMISSION_REFUSED','RESOLVING','QUEUED','TRANSFERRING','VALIDATING','INSTALLING','AWAITING_REVIEW','INSTALL_CONFIRMED','COMPLETION_UNVERIFIED','DISCARDED','CANCELLED','TRANSFER_FAILED','INTERRUPTED','VERIFY_REQUIRED','TRACKING_UNAVAILABLE','IDENTITY_MISMATCH','MISSING_RECEIPT','PAUSED','CANCELLED_PENDING','OUTCOME_UNAVAILABLE','UNKNOWN']
+    const states=['READY','SUBMITTING','ADMITTED','REVIEW','COMPLETE','BLOCKED','PAUSED','CANCELLED','FAILED']
+    if(!r||r.protocol!=='cb-usf6'||r.batch!==m.id||r.total!==m.items.length||r.offset!==offset||
+      !safeInt(r.revision)||typeof r.paused!=='boolean'||typeof r.requested!=='boolean'||
+      (action===null?r.requested:r.revision<=revision)||
+      !r.counts||Object.keys(r.counts).length!==states.length||!states.every(k=>safeInt(r.counts[k],r.total))||states.reduce((n,k)=>n+r.counts[k],0)!==r.total||
+      r.diagnostic_version!==1||!safeInt(r.installed,r.counts.COMPLETE)||!safeInt(r.unverified,r.counts.COMPLETE)||
+      r.installed+r.unverified!==r.counts.COMPLETE||!safeInt(r.discarded,r.counts.CANCELLED)||
+      !Array.isArray(r.rows)||r.rows.length!==Math.min(20,m.items.length-offset)||
+      new Set(r.rows.map(x=>x?.rank)).size!==r.rows.length||
+      !r.rows.every((x,i)=>x&&x.index===offset+i&&x.item===m.items[x.index]&&states.includes(x.state)&&
+        safeInt(x.rank,m.items.length-1)&&safeInt(x.attempts,3)&&safeInt(x.received)&&safeInt(x.bytes)&&
+        reasons.includes(x.reason)&&typeof x.retryable==='boolean'&&
+        (x.state==='COMPLETE'?['INSTALL_CONFIRMED','COMPLETION_UNVERIFIED'].includes(x.reason):!['INSTALL_CONFIRMED','COMPLETION_UNVERIFIED'].includes(x.reason))&&
+        (x.reason!=='DISCARDED'||x.state==='CANCELLED')&&(!x.retryable||['FAILED','BLOCKED','CANCELLED'].includes(x.state)))) fail('Invalid batch management acknowledgement')
+    return r
+  }
+  const snapshots = new WeakMap()
+  async function status(offset = 0) {
+    const m = await currentManifest()
+    if (!Number.isInteger(offset)||offset<0||offset>=m.items.length) fail('Invalid batch management input')
+    const result = await managementRequest(m,offset)
+    snapshots.set(result,{m,offset,revision:result.revision})
+    // Freeze exact rows and counts so callers cannot change identity or eligible actions.
+    result.rows.forEach(Object.freeze);Object.freeze(result.rows);Object.freeze(result.counts)
+    return Object.freeze(result)
+  }
+  async function control(snapshot,action,index=0) {
+    const binding=snapshots.get(snapshot)
+    if(!binding)fail('Invalid batch management input')
+    const m=await currentManifest()
+    if(m.id!==binding.m.id)fail('Invalid batch management input')
+    const all=['PAUSE_BATCH','RESUME_BATCH','CANCEL_PENDING','PAUSE','RESUME','CANCEL','RETRY','UP','DOWN']
+    if(!all.includes(action)||!Number.isInteger(index))fail('Invalid batch management input')
+    const batchAction=all.slice(0,3).includes(action)
+    const row=snapshot.rows.find(x=>x.index===index)
+    if(!batchAction&&(!row||(action==='RETRY'&&!row.retryable)))fail('Invalid batch management input')
+    snapshots.delete(snapshot) // one local intent; refresh after a refusal or lost acknowledgement
+    const result=await managementRequest(m,binding.offset,action,batchAction?0:index,binding.revision)
+    snapshots.set(result,{m,offset:result.offset,revision:result.revision})
+    result.rows.forEach(Object.freeze);Object.freeze(result.rows);Object.freeze(result.counts)
+    return Object.freeze(result)
+  }
+  const test=()=>authorized('ping','GET')
+  async function revoke() { await authorized('revoke','POST'); forgetSession();return true }
+  function connection() {
+    try { const s=session();return {paired:true,remembered:remembered(),seconds:Math.max(0,Math.ceil((s.expires-Date.now())/1000))} }
+    catch (_) {return {paired:false,remembered:remembered(),seconds:0}}
+  }
+  function saved() {
+    const pending=GM_getValue(BATCH_KEY,null),run=GM_getValue(RUN_KEY,null)
+    const summary=x=>x&&typeof x.id==='string'&&/^[0-9a-f]{64}$/.test(x.id)&&Array.isArray(x.items)&&
+      x.items.length>0&&x.items.length<=MAX?{id:x.id,total:x.items.length}:null
+    return {pending:summary(pending),run:summary(run),running:orchestrating}
+  }
+  const stop=()=>{stopRequested=true}
+  function forgetSession(){stop();generation++;GM_deleteValue(KEY);GM_deleteValue(GRANT)}
+  function forgetPending(){if(orchestrating)fail('A Cinderbox run is already active');GM_deleteValue(BATCH_KEY)}
+  const safeError=e=>{
+    const message=e instanceof Error?e.message:''
+    return /^(Local HTTP [0-9]{3}|Local connection (failed|timed out|aborted)|Unexpected endpoint|Invalid response|No live session; start a fresh test in Cinderbox|Invalid proof|Revocation not confirmed|Unexpected local service|Code must be exactly 9 digits|Invalid pairing response|Connection revoked|Invalid Stardew Valley batch \(1–500 unique exact files\)|Only a Stardew Valley list can be registered|Invalid batch acknowledgement|Another batch is pending; resume it first|No pending batch|Invalid saved batch|Invalid orchestration acknowledgement|Resolver unavailable|Choose 1–4 native jobs|No active batch snapshot; start the registered batch first|Invalid batch management (input|acknowledgement)|A Cinderbox run is already active)$/.test(message)?message:'Local request unavailable'
+  }
+  return Object.freeze({pair,test,revoke,connection,saved,registerSelection,resumeBatch,startDownloads,status,control,stop,forgetSession,forgetPending,safeError})
+})()
+
+/* NexusBatchDownloadX USF08 first-party Cinderbox panel; GPL-3.0-or-later. */
+const CINDERBOX_PANEL = (() => {
+  'use strict'
+  const api = CINDERBOX_USF, SLOT_KEY = 'CinderboxUSF08SlotsV1'
+  let current = null, busy = false, starting = false, lastProgress = null, message = ''
+  const slots = () => /^[1-4]$/.test(String(GM_getValue(SLOT_KEY,1))) ? Number(GM_getValue(SLOT_KEY,1)) : 1
+  function setSlots(value) { if (/^[1-4]$/.test(String(value))) GM_setValue(SLOT_KEY,Number(value)) }
+  const node = (tag, text='', cls='') => {
+    const el=document.createElement(tag)
+    if(cls)el.className=cls
+    if(text)el.textContent=text
+    return el
+  }
+  const line = (text,cls='nbd-field-hint') => node('div',text,cls)
+  function button(label,key,fn,{kind='ghost',disabled=false}={}) {
+    const b=node('button',label,'nbd-btn nbd-'+kind)
+    b.type='button';b.disabled=disabled;b.dataset.cbKey=key
+    b.addEventListener('click',event=>{
+      if(!event.isTrusted||b.disabled||!b.isConnected)return
+      event.preventDefault();event.stopPropagation()
+      fn()
+    })
+    return b
+  }
+  function group(...children) {const el=node('div','','nbd-cb-actions');el.append(...children);return el}
+  function section(parent,title) {parent.append(node('div',title,'nbd-section-title'))}
+  function slotsSelect() {
+    const select=node('select');select.dataset.cbKey='slots';select.setAttribute('aria-label','Maximum in-flight native jobs')
+    for(let i=1;i<=4;i++){const opt=node('option',String(i));opt.value=String(i);select.append(opt)}
+    select.value=String(slots())
+    select.addEventListener('change',e=>{if(e.isTrusted&&select.isConnected){setSlots(select.value);renderCurrent()}})
+    return select
+  }
+  function renderCurrent() {
+    const state=current
+    if(!state||state.panel.closed)return
+    if(state.panel.pointerDown){state.panel.deferred=()=>{if(current===state)renderCurrent()};return}
+    render(state)
+  }
+  function resultMessage(r) {
+    return 'Registered '+r.received+'/'+r.total+' files · '+r.batch.slice(0,12)+'…'
+  }
+  async function action(task,success) {
+    if(busy)return
+    busy=true;message='Working…';renderCurrent()
+    try {
+      const result=await task()
+      if(result!==null)message=success(result)
+      else message=''
+    }catch(e){message=api.safeError(e)+'. Check Cinderbox and refresh before repeating.'}
+    finally {busy=false;renderCurrent()}
+  }
+  function ask(state,text,fn) {
+    if(state!==current||state.panel.closed)return
+    state.confirmation={text,fn};renderCurrent()
+  }
+  function render(state) {
+    const {panel:p,context}=state
+    if(p.closed)return
+    const active=p.body.contains(document.activeElement)?document.activeElement.dataset.cbKey:null
+    const scroll=p.body.scrollTop
+    const conn=api.connection(), saved=api.saved(), entries=context.entries()
+    const connected=conn.paired||conn.remembered
+    const activeRun=starting||saved.running, blocked=busy||activeRun||!context.canStart()
+    if(state.snapshot && state.snapshot.batch!==saved.run?.id){state.snapshot=null;state.offset=0}
+    if(saved.run && state.offset>=saved.run.total)state.offset=0
+    p.body.replaceChildren()
+    // Native pairing secret is entered only in browser chrome, not in page DOM.
+    section(p.body,'Connection')
+    p.body.append(line(conn.remembered?'Direct connection remembered · opens automatically when Cinderbox is running':conn.paired?'Paired locally · '+Math.ceil(conn.seconds/60)+' min remaining':'Not connected. Enable direct connection in Cinderbox once.'))
+    p.body.append(group(
+      button(conn.remembered?'Reconnect':'Pair once & test','pair',()=>{
+        if (conn.remembered) return action(api.test,r=>'Connection authenticated · reply #'+r.pings)
+        const code=window.prompt('Enter the 9-digit one-time code shown in Cinderbox. The code is not stored in this page.')
+        if(code===null)return
+        action(()=>api.pair(code),r=>'Connection authenticated · reply #'+r.pings)
+      },{kind:'primary',disabled:busy||activeRun}),
+      button('Test connection','test',()=>action(api.test,r=>'Connection authenticated · reply #'+r.pings),{disabled:!connected||busy}),
+      button('Revoke','revoke',()=>ask(state,'Revoke browser access? Direct connection will require authorization again. Previously admitted native downloads are not cancelled.',()=>action(api.revoke,()=>{state.snapshot=null;return 'Connection revoked.'})),{disabled:!connected||busy}),
+      button('Forget connection','forget-session',()=>ask(state,'Forget this browser connection? Revoke access in Cinderbox too if you want to remove native trust.',()=>{api.forgetSession();state.snapshot=null;message='Local session forgotten.';renderCurrent()}),{disabled:!connected||busy})
+    ))
+    section(p.body,'Download list')
+    p.body.append(line(entries.length+' selected exact files · registered batches do not change your download list.'))
+    p.body.append(group(
+      button('Register list','register',()=>{
+        const frozen=context.entries()
+        ask(state,'Register '+frozen.length+' exact files? No download or installation will start.',()=>{
+          if(!context.canStart()){message='Stop the other download run first.';renderCurrent();return}
+          action(()=>api.registerSelection(frozen),resultMessage)
+        })
+      },{disabled:blocked||!connected||!entries.length,kind:'primary'}),
+      button('Resume registration','resume-registration',()=>action(api.resumeBatch,resultMessage),{disabled:blocked||!connected||!saved.pending}),
+      button('Forget pending snapshot','forget-pending',()=>ask(state,'Forget the pending browser snapshot? Native registration remains.',()=>action(()=>{api.forgetPending();return true},()=> 'Pending browser snapshot forgotten.')),{disabled:blocked||!saved.pending})
+    ))
+    if(saved.pending)p.body.append(line('Pending registration: '+saved.pending.id.slice(0,12)+'… · '+saved.pending.total+' files'))
+    const slotRow=node('div','','nbd-cb-slots')
+    slotRow.append(node('label','Maximum in-flight native jobs'),slotsSelect())
+    p.body.append(slotRow,line('Native archive transfers remain serial. Every archive requires approval in Cinderbox.'))
+    p.body.append(group(
+      button('Start registered downloads','start',()=>{
+        const frozen=context.entries(), limit=slots()
+        ask(state,'Start '+frozen.length+' registered files with '+limit+' in-flight native jobs? Every archive still needs approval.',()=>{
+          if(starting||busy||!context.canStart()){message='Stop the other download run first.';renderCurrent();return}
+          starting=true;lastProgress=null;state.snapshot=null;state.offset=0;message='Starting native handoffs…';renderCurrent()
+          Promise.resolve().then(()=>context.start(frozen,limit,r=>{lastProgress=r;renderCurrent()}))
+            .then(r=>{if(r)message='Batch '+r.state.toLowerCase()+'. Refresh native status for installation outcomes.'})
+            .catch(e=>{message=api.safeError(e)+'. Inspect native state before repeating.'})
+            .finally(()=>{starting=false;renderCurrent()})
+        })
+      },{kind:'primary',disabled:blocked||!connected||!entries.length}),
+      button('Stop requesting links','stop',()=>{api.stop();message='Stopping new link requests; admitted transfers continue.';renderCurrent()},{kind:'danger',disabled:!activeRun})
+    ))
+    if(lastProgress)p.body.append(line(lastProgress.state+' · '+lastProgress.review+' awaiting review · '+lastProgress.active+' in flight · '+lastProgress.blocked+' blocked','nbd-note'))
+    section(p.body,'Native batch')
+    if(saved.run)p.body.append(line('Batch '+saved.run.id.slice(0,12)+'… · '+saved.run.total+' files'))
+    else p.body.append(line('Start a registered batch to view its native status.'))
+    p.body.append(group(button('Refresh status','refresh',()=>action(async()=>{
+      const result=await api.status(state.offset);state.snapshot=result;return result
+    },()=> 'Native status refreshed.'),{disabled:busy||!connected||!saved.run})))
+    // If this page belongs to a previous run, never present its controls.
+    const snapshot=state.snapshot?.batch===saved.run?.id?state.snapshot:null
+    if(snapshot) {
+      p.body.append(line(snapshot.installed+' confirmed installations · '+snapshot.discarded+' discarded · '+snapshot.unverified+' unverified completions','nbd-note'))
+      p.body.append(line(Object.entries(snapshot.counts).filter(([,n])=>n>0).map(([k,n])=>n+' '+k.toLowerCase()).join(' · ')))
+      const doControl=(name,index)=>ask(state,
+        name==='CANCEL_PENDING'?'Cancel only unallocated files? Admitted jobs and reviews remain.':
+        name.replaceAll('_',' ').toLowerCase()+(name.endsWith('BATCH')?' handoffs for this batch?':' for '+snapshot.rows.find(x=>x.index===index)?.item+'?'),
+        ()=>action(async()=>{const result=await api.control(snapshot,name,index);state.snapshot=result;return result},
+          r=>r.requested?'Native transfer action requested; refresh to verify.':'Batch state saved.'))
+      p.body.append(group(
+        button(snapshot.paused?'Resume handoffs':'Pause handoffs','pause-batch',()=>doControl(snapshot.paused?'RESUME_BATCH':'PAUSE_BATCH',0),{disabled:busy||!connected}),
+        button('Cancel pending','cancel-pending',()=>doControl('CANCEL_PENDING',0),{disabled:busy||!connected,kind:'danger'})
+      ))
+      for(const row of snapshot.rows) {
+        const item=node('article','','nbd-cb-row')
+        const title=node('strong',(row.index+1)+'. '+row.item+' · '+row.state.toLowerCase())
+        item.append(title,line(row.reason.replaceAll('_',' ').toLowerCase()+' · priority '+(row.rank+1)))
+        if(row.bytes>0) {
+          const progress=node('progress');progress.max=row.bytes;progress.value=Math.min(row.received,row.bytes)
+          progress.setAttribute('aria-label','Transfer progress for '+row.item)
+          item.append(progress,line(Math.floor(progress.value/progress.max*100)+'% · '+row.received+' / '+row.bytes+' bytes'))
+        }
+        const controls=[]
+        const add=(name,label,kind='ghost')=>controls.push(button(label,name+'-'+row.index,()=>doControl(name,row.index),{kind,disabled:busy||!connected}))
+        if(row.state==='READY') {add('UP','Up');add('DOWN','Down')}
+        if(row.state==='ADMITTED')add('PAUSE','Pause')
+        if(row.state==='PAUSED')add('RESUME','Resume')
+        if(['READY','ADMITTED','PAUSED'].includes(row.state))add('CANCEL','Cancel','danger')
+        if(row.retryable)add('RETRY','Retry')
+        if(controls.length)item.append(group(...controls))
+        p.body.append(item)
+      }
+      const page=(offset)=>action(async()=>{const result=await api.status(offset);state.offset=offset;state.snapshot=result;return result},()=> 'Native status refreshed.')
+      p.body.append(group(
+        button('Previous','prev',()=>page(Math.max(0,state.offset-20)),{disabled:busy||state.offset===0||!connected}),
+        line((state.offset+1)+'–'+Math.min(state.offset+20,snapshot.total)+' / '+snapshot.total),
+        button('Next','next',()=>page(state.offset+20),{disabled:busy||state.offset+20>=snapshot.total||!connected})
+      ))
+    }
+    if(state.confirmation) {
+      const confirm=state.confirmation
+      const box=node('div','','nbd-cb-confirm nbd-note')
+      box.append(line(confirm.text),group(
+        button('Confirm','confirm',()=>{if(state.confirmation!==confirm)return;state.confirmation=null;confirm.fn();renderCurrent()},{kind:'primary',disabled:busy}),
+        button('Back','abort',()=>{state.confirmation=null;renderCurrent()})
+      ))
+      p.body.prepend(box)
+    }
+    // Keep confirmation and feedback in the sticky panel toolbar/footer, not alerts.
+    p.footer.replaceChildren()
+    const feedback=line(message||'','nbd-cb-feedback')
+    feedback.setAttribute('role','status')
+    p.footer.append(feedback,button('Close','close',()=>context.close()))
+    p.body.scrollTop=scroll
+    if(active)p.body.querySelectorAll('[data-cb-key]').forEach(el=>{if(el.dataset.cbKey===active)el.focus({preventScroll:true})})
+    if(state.confirmation)p.body.querySelector('.nbd-cb-confirm')?.scrollIntoView({block:'nearest'})
+  }
+  function mount(panel,context) {
+    current={panel,context,offset:0,snapshot:null,confirmation:null}
+    panel.body.classList.add('nbd-cb')
+    render(current)
+  }
+  return Object.freeze({mount,slots,setSlots})
+})()
+
+
 
 /*
  * Two parts in one script:
@@ -3654,7 +4170,30 @@ input{flex:1;min-width:0}#list{display:grid;grid-template-columns:repeat(auto-fi
       emit('run')
     }
 
+    let cinderboxBatchActive = false
+    const cinderboxEntries = () => [...bucket.values()].map(e => ({ mod: { ...e.mod }, file: { ...e.file }, gameId: e.gameId }))
+    const canStartCinderbox = () => !run.active && !run.starting && !cinderboxBatchActive && !otherTabRunning()
+    async function startCinderboxBatch(entries, slots, progress) {
+      if (!canStartCinderbox()) throw new Error('A Cinderbox run is already active')
+      cinderboxBatchActive = true
+      touchLock()
+      const heartbeat = setInterval(() => {
+        if (otherTabRunning()) CINDERBOX_USF.stop()
+        else touchLock()
+      }, 5000)
+      try {
+        return await CINDERBOX_USF.startDownloads(entries, entry => {
+          if (otherTabRunning()) { CINDERBOX_USF.stop(); return {error:'stopped'} }
+          return resolveDownloadUrl(entry, { nxm: true })
+        }, slots, progress)
+      } finally { clearInterval(heartbeat); releaseLock(); cinderboxBatchActive = false; emit('run') }
+    }
+    function openCinderbox() {
+      const p = openPanel({kind:'cinderbox', title:'Cinderbox', variant:'dialog'})
+      CINDERBOX_PANEL.mount(p, {entries:cinderboxEntries,canStart:canStartCinderbox,start:startCinderboxBatch,close:()=>closePanel()})
+    }
     async function startRun(keys, opts = {}) {
+      if (cinderboxBatchActive) return toast('Stop Cinderbox link requests before starting another download run.')
       if (run.active || run.starting) return toast(run.starting ? 'Choose a folder first.' : 'Downloads are already running.', { type: 'warn' })
       const entries = (keys || [...bucket.keys()]).map(k => bucket.get(k)).filter(Boolean)
       if (!entries.length) return toast('Your download list is empty.', { type: 'warn' })
@@ -4748,6 +5287,17 @@ input{flex:1;min-width:0}#list{display:grid;grid-template-columns:repeat(auto-fi
       .nbd-data-btns{flex:1 1 auto;max-width:none;justify-content:flex-start}
       .nbd-panel-body{padding:14px}
     }
+    .nbd-cb-tool{display:inline-flex;align-items:center;gap:4px;width:auto;padding:0 7px;font-size:12px;font-weight:700;color:var(--nbd-text)}
+    .nbd-cb-tool svg{flex:none}
+    .nbd-cb-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:8px 0}
+    .nbd-cb-actions .nbd-btn{white-space:normal;height:auto;min-height:34px;padding:6px 11px}
+    .nbd-cb-row{padding:12px 0;border-bottom:1px solid var(--nbd-border);overflow-wrap:anywhere}
+    .nbd-cb-row progress{display:block;width:100%;height:10px;accent-color:var(--nbd-accent);margin:8px 0}
+    .nbd-cb-slots{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:12px 0}
+    .nbd-cb-slots select{min-width:70px}
+    .nbd-cb-confirm{border:1px solid var(--nbd-accent)}
+    .nbd-cb-feedback{flex:1 1 160px;overflow-wrap:anywhere;color:var(--nbd-muted);font-size:12px}
+    @media(max-width:420px){.nbd-cb-tool{font-size:11px;padding:0 5px}.nbd-bar-statuswrap{flex:1 1 105px}}
     @media (prefers-reduced-motion:reduce){.nbd-ui,.nbd-ui *{animation:none!important;transition:none!important}}
     `
     function applyStyles() {
@@ -5250,6 +5800,7 @@ input{flex:1;min-width:0}#list{display:grid;grid-template-columns:repeat(auto-fi
           <div class="nbd-bar-actions" data-f="actions"></div>
           <div class="nbd-bar-tools">
             <button class="nbd-icon" data-act="help" title="How it works" aria-label="How it works">${ICON.help}</button>
+            <button type="button" class="nbd-icon nbd-cb-tool" data-act="cinderbox" title="Cinderbox" aria-label="Cinderbox">${ICON.box}<span>Cinderbox</span></button>
             <button class="nbd-icon" data-act="settings" title="Settings" aria-label="Settings">${ICON.gear}</button>
             <button class="nbd-icon" data-act="collapse" title="Minimise" aria-label="Minimise">${ICON.min}</button>
           </div>
@@ -5489,6 +6040,9 @@ input{flex:1;min-width:0}#list{display:grid;grid-template-columns:repeat(auto-fi
           break
         case 'help':
           openHelp()
+          break
+        case 'cinderbox':
+          if (e.isTrusted) openCinderbox()
           break
         case 'settings':
           openSettings()
@@ -6382,6 +6936,7 @@ input{flex:1;min-width:0}#list{display:grid;grid-template-columns:repeat(auto-fi
         }
         case 'more':
           toggleMenu(p, b, [
+            { label: 'Open Cinderbox', icon: ICON.box, fn: () => openCinderbox() },
             {
               label: 'Copy as text',
               icon: ICON.copy,
@@ -7181,6 +7736,9 @@ input{flex:1;min-width:0}#list{display:grid;grid-template-columns:repeat(auto-fi
           ${batchBasic()
             .map(d => fieldHtml(d, cfg[d.key], 'b'))
             .join('')}
+          <div class="nbd-section-title">Cinderbox</div>
+          <div class="nbd-data-row"><div class="nbd-field-text">Native mod manager<div class="nbd-field-hint">Pair, register, start and manage Stardew Valley batches.</div></div><button class="nbd-btn nbd-ghost" data-act="cb-open">Open Cinderbox</button></div>
+          <div class="nbd-field"><div class="nbd-field-text"><label for="nbd-cb-default-slots">Native in-flight jobs</label><div class="nbd-field-hint">The native archive transfer worker remains serial.</div></div><select id="nbd-cb-default-slots" aria-label="Native in-flight jobs">${[1,2,3,4].map(v=>'<option value="'+v+'"'+(CINDERBOX_PANEL.slots()===v?' selected':'')+'>'+v+'</option>').join('')}</select></div>
           <div class="nbd-section-title">Saved files</div>
           ${libraryFields()
             .map(d => fieldHtml(d, cfg[d.key], 'b'))
@@ -7239,6 +7797,9 @@ input{flex:1;min-width:0}#list{display:grid;grid-template-columns:repeat(auto-fi
         }
         flashSaved()
       }
+      p.body.addEventListener('change', e=>{
+        if(e.isTrusted && e.target.id==='nbd-cb-default-slots') { CINDERBOX_PANEL.setSlots(e.target.value);flashSaved() }
+      })
       p.body.addEventListener('change', onEdit)
       p.body.addEventListener('click', e => {
         const b = e.target.closest('[data-act]')
@@ -7249,6 +7810,7 @@ input{flex:1;min-width:0}#list{display:grid;grid-template-columns:repeat(auto-fi
             render()
             flashSaved()
           })
+        else if (b.dataset.act === 'cb-open') { if(e.isTrusted) openCinderbox() }
         else if (b.dataset.act === 'd-export') exportList()
         else if (b.dataset.act === 'd-import') openImport({ back: openSettings })
         else if (b.dataset.act === 'd-fixnames') openFixNames({ back: openSettings })
@@ -7260,6 +7822,7 @@ input{flex:1;min-width:0}#list{display:grid;grid-template-columns:repeat(auto-fi
           })
         else if (b.dataset.act === 'd-reset')
           armOrRun(b, () => {
+            CINDERBOX_PANEL.setSlots(1)
             cfg = sanitizeConfig({ ...DEFAULTS })
             saveConfig()
             applyBodyClasses()
@@ -7362,6 +7925,7 @@ input{flex:1;min-width:0}#list{display:grid;grid-template-columns:repeat(auto-fi
       setInterval(checkOther, 10000)
       if (typeof GM_registerMenuCommand === 'function') {
         GM_registerMenuCommand('Open download list', () => openList())
+        GM_registerMenuCommand('Cinderbox', () => openCinderbox())
         GM_registerMenuCommand('Add from a file or links…', () => openImport())
         GM_registerMenuCommand('Settings', () => openSettings())
         GM_registerMenuCommand('How it works', () => openHelp())
@@ -7375,7 +7939,7 @@ input{flex:1;min-width:0}#list{display:grid;grid-template-columns:repeat(auto-fi
       window.addEventListener('beforeunload', e => {
         saveBucket.flush()
         saveHistory.flush()
-        if (run.active && cfg.WarnOnLeave && Date.now() > quietLeaveUntil) {
+        if ((run.active || cinderboxBatchActive) && cfg.WarnOnLeave && Date.now() > quietLeaveUntil) {
           e.preventDefault()
           e.returnValue = ''
         }
@@ -7384,7 +7948,8 @@ input{flex:1;min-width:0}#list{display:grid;grid-template-columns:repeat(auto-fi
       window.addEventListener('pagehide', () => {
         saveBucket.flush()
         saveHistory.flush()
-        if (run.active) releaseLock()
+        if (cinderboxBatchActive) CINDERBOX_USF.stop()
+        if (run.active || cinderboxBatchActive) releaseLock()
       })
       let lastUrl = location.href
       const check = () => {
@@ -7409,103 +7974,4 @@ input{flex:1;min-width:0}#list{display:grid;grid-template-columns:repeat(auto-fi
   })()
 })()
 
-/*
- * NexusBatchDownloadX USF02 transport probe, modified 2026-12-26.
- * GPL-3.0-or-later. No interaction with upstream download logic.
- */
-;(function () {
-  'use strict'
-  const BASE = 'http://127.0.0.1:38473/usf2/'
-  const KEY = 'CinderboxUSF02ProbeSessionV1'
-  const PROTOCOL = 'cb-usf2'
-  let busy = false
-  const fail = msg => { throw new Error(msg) }
-  const nonce = () => Array.from(crypto.getRandomValues(new Uint8Array(16)),
-    n => n.toString(16).padStart(2, '0')).join('')
-  function request(route, method, headers = {}) {
-    return new Promise((resolve, reject) => {
-      const url = BASE + route
-      GM_xmlhttpRequest({
-        url, method, headers, anonymous: true, redirect: 'error', timeout: 5000,
-        onload: r => {
-          if (r.finalUrl !== url) return reject(new Error('Unexpected endpoint'))
-          if (r.status !== 200) return reject(new Error('Local HTTP ' + Number(r.status)))
-          if (typeof r.responseText !== 'string' || r.responseText.length > 1024)
-            return reject(new Error('Invalid response'))
-          try { resolve(JSON.parse(r.responseText)) }
-          catch (_) { reject(new Error('Invalid response')) }
-        },
-        onerror: () => reject(new Error('Local connection failed')),
-        ontimeout: () => reject(new Error('Local connection timed out')),
-        onabort: () => reject(new Error('Local connection aborted'))
-      })
-    })
-  }
-  function session() {
-    const s = GM_getValue(KEY, null)
-    if (!s || typeof s.token !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(s.token)
-        || !Number.isSafeInteger(s.expires) || s.expires <= Date.now()
-        || s.expires > Date.now() + 600000) {
-      GM_deleteValue(KEY)
-      fail('No live session; start a fresh test in Cinderbox')
-    }
-    return s
-  }
-  async function authorized(route, method) {
-    const s = session(), n = nonce()
-    try {
-      const r = await request(route, method, { Authorization: 'Bearer ' + s.token, 'X-CB-Nonce': n })
-      if (route === 'ping' && (r.protocol !== PROTOCOL || r.nonce !== n ||
-          !Number.isSafeInteger(r.pings) || r.pings < 1 || r.pings > 64)) fail('Invalid proof')
-      if (route === 'revoke' && r.revoked !== true) fail('Revocation not confirmed')
-      return r
-    } catch (e) {
-      if (e.message === 'Local HTTP 401' && GM_getValue(KEY, null)?.token === s.token)
-        GM_deleteValue(KEY)
-      throw e
-    }
-  }
-  async function pair() {
-    const hello = await request('hello', 'GET')
-    if (hello.protocol !== PROTOCOL || typeof hello.challenge !== 'string' ||
-        !/^[A-Za-z0-9_-]{32}$/.test(hello.challenge)) fail('Unexpected local service')
-    const code = prompt('Cinderbox one-time code (9 digits). Only enter the code shown in the app.')
-    if (code === null) return null
-    if (!/^[0-9]{9}$/.test(code)) fail('Code must be exactly 9 digits')
-    const r = await request('pair', 'POST', { 'X-CB-Code': code, 'X-CB-Challenge': hello.challenge })
-    if (r.protocol !== PROTOCOL || typeof r.token !== 'string' ||
-        !/^[A-Za-z0-9_-]{43}$/.test(r.token) || !Number.isSafeInteger(r.ttl_ms) ||
-        r.ttl_ms <= 0 || r.ttl_ms > 600000) fail('Invalid pairing response')
-    GM_setValue(KEY, { token: r.token, expires: Date.now() + r.ttl_ms })
-    return authorized('ping', 'GET')
-  }
-  function command(action, success) {
-    return async () => {
-      if (busy) return
-      busy = true
-      try {
-        const result = await action()
-        if (result !== null) alert(success(result))
-      } catch (e) {
-        const message = e instanceof Error ? e.message : ''
-        const allowed = /^(Local HTTP [0-9]{3}|Local connection (failed|timed out|aborted)|Unexpected endpoint|Invalid response|No live session; start a fresh test in Cinderbox|Invalid proof|Revocation not confirmed|Unexpected local service|Code must be exactly 9 digits|Invalid pairing response)$/
-        alert('Cinderbox test failed: ' + (allowed.test(message) ? message : 'Local request unavailable') +
-          '. Check the app window and Tampermonkey permission for 127.0.0.1.')
-      } finally { busy = false }
-    }
-  }
-  if (typeof GM_registerMenuCommand !== 'function') return
-  GM_registerMenuCommand('Cinderbox: Pair & test', command(pair,
-    r => 'Cinderbox authenticated reply #' + r.pings + '. No mod action performed.'))
-  GM_registerMenuCommand('Cinderbox: Test connection', command(() => authorized('ping', 'GET'),
-    r => 'Cinderbox authenticated reply #' + r.pings + '. No mod action performed.'))
-  GM_registerMenuCommand('Cinderbox: Revoke connection', command(async () => {
-    await authorized('revoke', 'POST')
-    GM_deleteValue(KEY)
-    return true
-  }, () => 'Cinderbox confirmed revocation.'))
-  GM_registerMenuCommand('Cinderbox: Forget local session', () => {
-    GM_deleteValue(KEY)
-    alert('Local session forgotten. Stop the test in Cinderbox to revoke its token.')
-  })
 })()
