@@ -4,6 +4,7 @@ const assert=require('node:assert/strict')
 const {chromium}=require('playwright')
 const fs=require('node:fs')
 const built=fs.readFileSync(__dirname+'/../NexusBatchDownloadX.user.js','utf8')
+const version=fs.readFileSync(__dirname+'/../VERSION','utf8').trim()
 ;(async()=>{
   const browser=await chromium.launch({headless:true,args:['--no-sandbox']})
   try {
@@ -11,14 +12,14 @@ const built=fs.readFileSync(__dirname+'/../NexusBatchDownloadX.user.js','utf8')
       const page=await browser.newPage({viewport:{width,height:800}})
       await page.route('**/*',route=>route.request().url()==='https://www.nexusmods.com/stardewvalley/mods'?
         route.fulfill({contentType:'text/html',body:'<!doctype html><html><head><title>Fixture</title></head><body><main><h1>Mods fixture</h1></main></body></html>'}):route.abort())
-      await page.addInitScript(()=>{
+      await page.addInitScript(version=>{
         const storage=new Map([['NexusBatchDownload.bucket',JSON.stringify({v:2,entries:[{
           mod:{gameDomain:'stardewvalley',modId:'1',name:'Fixture',baseUrl:'https://www.nexusmods.com/stardewvalley/mods/1'},
           file:{id:'2',name:'Fixture archive',sizeKB:1}
         }]})]])
         const calls=[],menus=[]
         window.__fixture={calls,menus,storage}
-        window.GM_info={script:{version:'2.6.0.8'},scriptHandler:'Tampermonkey'}
+        window.GM_info={script:{version},scriptHandler:'Tampermonkey'}
         window.unsafeWindow=window
         window.GM_getValue=(k,d)=>storage.get(k)??d
         window.GM_setValue=(k,v)=>storage.set(k,v)
@@ -47,7 +48,7 @@ const built=fs.readFileSync(__dirname+'/../NexusBatchDownloadX.user.js','utf8')
           queueMicrotask(()=>r.onload({status,finalUrl:r.url,responseText:JSON.stringify(data)}))
           return {abort(){}}
         }
-      })
+      },version)
       await page.goto('https://www.nexusmods.com/stardewvalley/mods')
       await page.addScriptTag({content:built})
       const toolbar=page.locator('#nbd-bar [data-act="cinderbox"]')

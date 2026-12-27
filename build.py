@@ -2,14 +2,18 @@
 import hashlib
 from pathlib import Path
 import sys
+import re
 root = Path(__file__).resolve().parent
+version = (root / "VERSION").read_text(encoding="ascii").strip()
+assert re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){3}", version), "Expected four-part numeric VERSION"
+release_base = b"https://github.com/Mikeyphw/NexusBatchDownloadX/releases/latest/download/"
 source = (root / "upstream/NexusBatchDownload-2.6.0.user.js").read_bytes()
 assert hashlib.sha256(source).hexdigest() == "18fba915f7083334daa961a2cc923345a2806ffbdf4e675bb037572eb4fbe706"
 header, end, body = source.partition(b"// ==/UserScript==")
 assert end and b"// @license     GPL-3.0-or-later" in header
 replacements = {
     b"// @name        Nexus Batch Download (Listing Pages)": b"// @name        Nexus Batch Download X",
-    b"// @version     2.6.0": b"// @version     2.6.0.8",
+    b"// @version     2.6.0": b"// @version     " + version.encode("ascii"),
     b"// @namespace   NexusBatchDownload": b"// @namespace   https://github.com/Mikeyphw/NexusBatchDownloadX",
 }
 for a, b in replacements.items():
@@ -17,7 +21,9 @@ for a, b in replacements.items():
     header = header.replace(a,b)
 header = b"\n".join(line for line in header.split(b"\n")
                     if not line.startswith((b"// @downloadURL", b"// @updateURL")))
-header += b"// @grant       GM_deleteValue\n// @connect     127.0.0.1\n// @downloadURL none\n// @updateURL   none\n"
+header += (b"// @grant       GM_deleteValue\n// @connect     127.0.0.1\n"
+           b"// @downloadURL " + release_base + b"NexusBatchDownloadX.user.js\n"
+           b"// @updateURL   " + release_base + b"NexusBatchDownloadX.meta.js\n")
 # Exact source-bound hooks. Cinderbox stays in the private userscript scope.
 hooks = {
     b"    async function startRun(keys, opts = {}) {":
@@ -102,9 +108,13 @@ for a,b in hooks.items():
 built = (header + end + b"\n;(function () {\n'use strict'\n" +
          (root / "src/cinderbox-probe.js").read_bytes() + b"\n" +
          (root / "src/cinderbox-panel.js").read_bytes() + b"\n" + body + b"\n})()\n")
-out = root / "NexusBatchDownloadX.user.js"
-if "--check" in sys.argv:
-    assert out.read_bytes() == built, "Generated userscript differs"
-else:
-    out.write_bytes(built)
+outputs = {
+    root / "NexusBatchDownloadX.user.js": built,
+    root / "NexusBatchDownloadX.meta.js": header + end + b"\n",
+}
+for out, data in outputs.items():
+    if "--check" in sys.argv:
+        assert out.read_bytes() == data, f"Generated file differs: {out.name}"
+    else:
+        out.write_bytes(data)
 print("Upstream SHA-256 verified; exact Cinderbox UI/transport hooks applied.")

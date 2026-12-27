@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name        Nexus Batch Download X
 // @description Batch-download Nexus mods from listings, search results, profiles and collections. Tick mods to build a list, then save them into a folder (one per mod, with pictures and a searchable page), as one zip, through your browser, or to your mod manager. Warns about missing requirements. Includes Nexus No Wait ++ for single mod pages.
-// @version     2.6.0.8
+// @version     2.6.0.9
 // @namespace   https://github.com/Mikeyphw/NexusBatchDownloadX
 // @author      Batch features: generated companion · No Wait++ module: Torkelicious (https://github.com/torkelicious/nexus-no-wait-pp)
 // @license     GPL-3.0-or-later
@@ -30,8 +30,8 @@
 // @connect     raw.githubusercontent.com
 // @grant       GM_deleteValue
 // @connect     127.0.0.1
-// @downloadURL none
-// @updateURL   none
+// @downloadURL https://github.com/Mikeyphw/NexusBatchDownloadX/releases/latest/download/NexusBatchDownloadX.user.js
+// @updateURL   https://github.com/Mikeyphw/NexusBatchDownloadX/releases/latest/download/NexusBatchDownloadX.meta.js
 // ==/UserScript==
 ;(function () {
 'use strict'
