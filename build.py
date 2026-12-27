@@ -9,7 +9,7 @@ header, end, body = source.partition(b"// ==/UserScript==")
 assert end and b"// @license     GPL-3.0-or-later" in header
 replacements = {
     b"// @name        Nexus Batch Download (Listing Pages)": b"// @name        Nexus Batch Download X",
-    b"// @version     2.6.0": b"// @version     2.6.0.7",
+    b"// @version     2.6.0": b"// @version     2.6.0.8",
     b"// @namespace   NexusBatchDownload": b"// @namespace   https://github.com/Mikeyphw/NexusBatchDownloadX",
 }
 for a, b in replacements.items():

@@ -18,7 +18,7 @@ const built=fs.readFileSync(__dirname+'/../NexusBatchDownloadX.user.js','utf8')
         }]})]])
         const calls=[],menus=[]
         window.__fixture={calls,menus,storage}
-        window.GM_info={script:{version:'2.6.0.7'},scriptHandler:'Tampermonkey'}
+        window.GM_info={script:{version:'2.6.0.8'},scriptHandler:'Tampermonkey'}
         window.unsafeWindow=window
         window.GM_getValue=(k,d)=>storage.get(k)??d
         window.GM_setValue=(k,v)=>storage.set(k,v)

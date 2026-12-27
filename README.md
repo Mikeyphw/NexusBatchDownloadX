@@ -133,6 +133,18 @@ If only the browser forgets, revoke in Cinderbox before enrolling again.
 The app must be running; Android may terminate it in the background.
 Archive review is unchanged.
 
+## Launch Cinderbox automatically (USF10, v2.6.0.8)
+
+After the one-time direct connection authorization, select **Download with
+Cinderbox** in the floating toolbar panel and confirm. The script uses a
+credential-free Android launch link when the process is cold or unknown,
+waits for the authenticated bridge, registers the exact list, and starts
+native handoffs. A recently verified live connection is tested directly.
+If Android opens Cinderbox in front of Iceraven, return to the browser if
+needed so the userscript can continue. An explicit Open Cinderbox action is
+available if the browser blocks external launch. No background service,
+new pairing code, or automatic archive installation is required.
+
 ## Development
 
 ```sh

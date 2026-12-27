@@ -26,6 +26,7 @@ function fixture(){
     rows:[{index:0,item:'1:2',state:'READY',reason:'AWAITING_LINK',rank:0,bytes:0,retryable:false}],revision:1}
   const api={
     connection:()=>({paired,seconds:90}),saved:()=>({running,pending:null,run:registered?{id:snapshot.batch,total:1}:null}),
+    prepareConnection:async()=>null,openApp:()=>{},
     pair:async code=>{calls.push(['pair',code]);paired=true;return {pings:1}},
     test:async()=>{calls.push(['test']);return {pings:2}},revoke:async()=>{paired=false;calls.push(['revoke'])},
     registerSelection:async entries=>{calls.push(['register',entries]);registered=true;return {batch:snapshot.batch,total:1,received:1}},
@@ -78,4 +79,29 @@ test('generated source hooks a single Cinderbox menu opener and toolbar/settings
   assert.match(built,/data-act="cb-open"/)
   assert.match(built,/if \(e\.isTrusted\) openCinderbox\(\)/)
   assert.match(built,/if \(cinderboxBatchActive\) CINDERBOX_USF\.stop\(\)/)
+})
+test('Download with Cinderbox waits for wake/authentication, then registers and starts exactly once',async()=>{
+  const f=fixture()
+  await f.click('pair')
+  let resolveWake
+  f.api.prepareConnection=()=>{f.calls.push(['prepare']);return new Promise(r=>{resolveWake=r})}
+  await f.click('download')
+  assert.equal(f.calls.length,1)
+  await f.click('confirm',false)
+  assert.equal(f.calls.length,1)
+  await f.click('confirm')
+  assert.deepEqual(f.calls.map(x=>x[0]),['pair','prepare'])
+  resolveWake()
+  await new Promise(r=>setImmediate(r))
+  assert.deepEqual(f.calls.map(x=>x[0]),['pair','prepare','register','start'])
+  await f.click('stop')
+})
+test('stop while cold wake is pending prevents registration and download dispatch',async()=>{
+  const f=fixture()
+  await f.click('pair')
+  let resolveWake
+  f.api.prepareConnection=()=>new Promise(r=>{resolveWake=r})
+  await f.click('download');await f.click('confirm');await f.click('stop')
+  resolveWake();await new Promise(r=>setImmediate(r))
+  assert.deepEqual(f.calls.map(x=>x[0]),['pair','stop'])
 })

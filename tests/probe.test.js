@@ -7,7 +7,7 @@ const source = fs.readFileSync(__dirname + '/../src/cinderbox-probe.js', 'utf8')
 const token = 'T'.repeat(43), challenge = 'C'.repeat(32)
 function fixture(responder, input = '123456789') {
   const calls = [], menus = {}, alerts = [], storage = new Map()
-  const context=vm.createContext( {crypto, Date, Error, Uint8Array, TextEncoder, btoa,
+  const context=vm.createContext( {crypto, Date, Error, Uint8Array, TextEncoder, btoa, setTimeout:fn=>setImmediate(fn),
     GM_registerMenuCommand: (name, cb) => menus[name] = cb,
     GM_getValue: (k, d) => storage.get(k) ?? d,
     GM_setValue: (k,v) => storage.set(k,v), GM_deleteValue: k => storage.delete(k),
@@ -81,4 +81,37 @@ test('remembered browser reconnects after native restart; proof is not the grant
   f.storage.delete('CinderboxUSF02ProbeSessionV1')
   await f.api.test();assert.equal(reconnects,2)
   await f.api.revoke();assert.equal(f.storage.size,0)
+})
+test('cold wake is synchronous and credential-free, then authenticates; warm path stays in browser',async()=>{
+  const grant='G'.repeat(43), launches=[]
+  let ready=false, failures=0
+  const f=fixture(r=>{
+    if(!ready){failures++;ready=true;r.onerror();return}
+    if(r.url.endsWith('/reconnect-hello'))ok(r,{protocol:'cb-usf2',challenge})
+    else if(r.url.endsWith('/reconnect')){
+      assert.equal(r.headers['X-CB-Grant'],undefined)
+      ok(r,{protocol:'cb-usf2',token,ttl_ms:60000})
+    }else if(r.url.endsWith('/ping'))ok(r,{protocol:'cb-usf2',nonce:r.headers['X-CB-Nonce'],pings:1})
+    else assert.fail('unexpected mutation')
+  })
+  f.storage.set('CinderboxUSF09RememberedBrowserV1',grant)
+  const pending=f.api.prepareConnection(uri=>launches.push(uri))
+  assert.deepEqual(launches,['cinderbox-companion://userscript/connect'])
+  await pending
+  assert.equal(failures,1)
+  await f.api.prepareConnection(uri=>launches.push(uri))
+  assert.equal(launches.length,1)
+  assert(f.calls.every(r=>!r.url.includes(grant)))
+})
+test('wake does not retry rejected trust, and unavailable startup is bounded',async()=>{
+  const grant='G'.repeat(43), key='CinderboxUSF09RememberedBrowserV1'
+  const r=fixture(q=>q.onload({status:403,finalUrl:q.url,responseText:'{}'}))
+  r.storage.set(key,grant)
+  let launches=0
+  await assert.rejects(r.api.prepareConnection(()=>launches++),/Local HTTP 403/)
+  assert.equal(launches,1);assert.equal(r.calls.length,1)
+  const f=fixture(q=>q.onerror())
+  f.storage.set(key,grant)
+  await assert.rejects(f.api.prepareConnection(()=>launches++),/Cinderbox did not connect/)
+  assert.equal(launches,2);assert.equal(f.calls.length,12)
 })

@@ -5,6 +5,8 @@
 const CINDERBOX_USF = (function () {
   'use strict'
   const BASE = 'http://127.0.0.1:38473/'
+  const WAKE_URI = 'cinderbox-companion://userscript/connect'
+  let lastProof = null
   const BATCH_KEY = 'CinderboxUSF03PendingManifestV1'
   const RUN_KEY = 'CinderboxUSF06ActiveManifestV1'
   const BATCH_PROTOCOL = 'cb-usf3'
@@ -106,7 +108,7 @@ const CINDERBOX_USF = (function () {
     saveToken(r)
     if (hello.remembered === true) GM_setValue(GRANT,r.grant)
     else GM_deleteValue(GRANT)
-    return authorized('ping', 'GET')
+    return test()
   }
   function validateItems(items) {
     if (!Array.isArray(items) || items.length < 1 || items.length > MAX ||
@@ -304,7 +306,50 @@ const CINDERBOX_USF = (function () {
     result.rows.forEach(Object.freeze);Object.freeze(result.rows);Object.freeze(result.counts)
     return Object.freeze(result)
   }
-  const test=()=>authorized('ping','GET')
+  async function test() {
+    try {
+      const result = await authorized('ping','GET')
+      lastProof = Date.now()
+      return result
+    } catch(e) { lastProof=null;throw e }
+  }
+  const offline = e => /^Local connection (failed|timed out)$/.test(e?.message)
+  function openApp(launch) {
+    if (typeof launch !== 'function') fail('Cinderbox launch unavailable')
+    // Fixed URI only: never append a grant, token, batch or provider link.
+    launch(WAKE_URI)
+  }
+  async function waitForWake(epoch) {
+    // Bounded read-only health checks. No command is dispatched until authentication.
+    // On returning from Android's app switch, try once even if timers were suspended.
+    for (let attempt=0;attempt<12;attempt++) {
+      if (epoch!==generation || !remembered()) fail('Connection revoked')
+      try { return await test() }
+      catch (e) {
+        if (!offline(e)) throw e
+        if (attempt===11) fail('Cinderbox did not connect; open the app and return to Nexus')
+        await delay(500)
+      }
+    }
+  }
+  function prepareConnection(launch) {
+    if (!remembered()) return Promise.resolve(null) // legacy temporary sessions
+    const epoch = generation
+    if (lastProof===null || Date.now()-lastProof>60000) {
+      // Unknown/cold process: launch synchronously in the trusted click, not
+      // after a failed async HTTP call that may lose Firefox user activation.
+      openApp(launch)
+      return waitForWake(epoch)
+    }
+    return test().catch(e=>{
+      if (!offline(e)) throw e
+      // A recently verified process may have died. The caller exposes a
+      // trusted retry button if the browser rejects an asynchronous launch.
+      if (epoch!==generation || !remembered()) fail('Connection revoked')
+      openApp(launch)
+      return waitForWake(epoch)
+    })
+  }
   async function revoke() { await authorized('revoke','POST'); forgetSession();return true }
   function connection() {
     try { const s=session();return {paired:true,remembered:remembered(),seconds:Math.max(0,Math.ceil((s.expires-Date.now())/1000))} }
@@ -317,11 +362,11 @@ const CINDERBOX_USF = (function () {
     return {pending:summary(pending),run:summary(run),running:orchestrating}
   }
   const stop=()=>{stopRequested=true}
-  function forgetSession(){stop();generation++;GM_deleteValue(KEY);GM_deleteValue(GRANT)}
+  function forgetSession(){stop();lastProof=null;generation++;GM_deleteValue(KEY);GM_deleteValue(GRANT)}
   function forgetPending(){if(orchestrating)fail('A Cinderbox run is already active');GM_deleteValue(BATCH_KEY)}
   const safeError=e=>{
     const message=e instanceof Error?e.message:''
-    return /^(Local HTTP [0-9]{3}|Local connection (failed|timed out|aborted)|Unexpected endpoint|Invalid response|No live session; start a fresh test in Cinderbox|Invalid proof|Revocation not confirmed|Unexpected local service|Code must be exactly 9 digits|Invalid pairing response|Connection revoked|Invalid Stardew Valley batch \(1–500 unique exact files\)|Only a Stardew Valley list can be registered|Invalid batch acknowledgement|Another batch is pending; resume it first|No pending batch|Invalid saved batch|Invalid orchestration acknowledgement|Resolver unavailable|Choose 1–4 native jobs|No active batch snapshot; start the registered batch first|Invalid batch management (input|acknowledgement)|A Cinderbox run is already active)$/.test(message)?message:'Local request unavailable'
+    return /^(Local HTTP [0-9]{3}|Local connection (failed|timed out|aborted)|Unexpected endpoint|Invalid response|No live session; start a fresh test in Cinderbox|Invalid proof|Revocation not confirmed|Unexpected local service|Code must be exactly 9 digits|Invalid pairing response|Connection revoked|Cinderbox launch unavailable|Cinderbox did not connect; open the app and return to Nexus|Invalid Stardew Valley batch \(1–500 unique exact files\)|Only a Stardew Valley list can be registered|Invalid batch acknowledgement|Another batch is pending; resume it first|No pending batch|Invalid saved batch|Invalid orchestration acknowledgement|Resolver unavailable|Choose 1–4 native jobs|No active batch snapshot; start the registered batch first|Invalid batch management (input|acknowledgement)|A Cinderbox run is already active)$/.test(message)?message:'Local request unavailable'
   }
-  return Object.freeze({pair,test,revoke,connection,saved,registerSelection,resumeBatch,startDownloads,status,control,stop,forgetSession,forgetPending,safeError})
+  return Object.freeze({pair,test,openApp,prepareConnection,revoke,connection,saved,registerSelection,resumeBatch,startDownloads,status,control,stop,forgetSession,forgetPending,safeError})
 })()

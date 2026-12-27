@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name        Nexus Batch Download X
 // @description Batch-download Nexus mods from listings, search results, profiles and collections. Tick mods to build a list, then save them into a folder (one per mod, with pictures and a searchable page), as one zip, through your browser, or to your mod manager. Warns about missing requirements. Includes Nexus No Wait ++ for single mod pages.
-// @version     2.6.0.7
+// @version     2.6.0.8
 // @namespace   https://github.com/Mikeyphw/NexusBatchDownloadX
 // @author      Batch features: generated companion · No Wait++ module: Torkelicious (https://github.com/torkelicious/nexus-no-wait-pp)
 // @license     GPL-3.0-or-later
@@ -42,6 +42,8 @@
 const CINDERBOX_USF = (function () {
   'use strict'
   const BASE = 'http://127.0.0.1:38473/'
+  const WAKE_URI = 'cinderbox-companion://userscript/connect'
+  let lastProof = null
   const BATCH_KEY = 'CinderboxUSF03PendingManifestV1'
   const RUN_KEY = 'CinderboxUSF06ActiveManifestV1'
   const BATCH_PROTOCOL = 'cb-usf3'
@@ -143,7 +145,7 @@ const CINDERBOX_USF = (function () {
     saveToken(r)
     if (hello.remembered === true) GM_setValue(GRANT,r.grant)
     else GM_deleteValue(GRANT)
-    return authorized('ping', 'GET')
+    return test()
   }
   function validateItems(items) {
     if (!Array.isArray(items) || items.length < 1 || items.length > MAX ||
@@ -341,7 +343,50 @@ const CINDERBOX_USF = (function () {
     result.rows.forEach(Object.freeze);Object.freeze(result.rows);Object.freeze(result.counts)
     return Object.freeze(result)
   }
-  const test=()=>authorized('ping','GET')
+  async function test() {
+    try {
+      const result = await authorized('ping','GET')
+      lastProof = Date.now()
+      return result
+    } catch(e) { lastProof=null;throw e }
+  }
+  const offline = e => /^Local connection (failed|timed out)$/.test(e?.message)
+  function openApp(launch) {
+    if (typeof launch !== 'function') fail('Cinderbox launch unavailable')
+    // Fixed URI only: never append a grant, token, batch or provider link.
+    launch(WAKE_URI)
+  }
+  async function waitForWake(epoch) {
+    // Bounded read-only health checks. No command is dispatched until authentication.
+    // On returning from Android's app switch, try once even if timers were suspended.
+    for (let attempt=0;attempt<12;attempt++) {
+      if (epoch!==generation || !remembered()) fail('Connection revoked')
+      try { return await test() }
+      catch (e) {
+        if (!offline(e)) throw e
+        if (attempt===11) fail('Cinderbox did not connect; open the app and return to Nexus')
+        await delay(500)
+      }
+    }
+  }
+  function prepareConnection(launch) {
+    if (!remembered()) return Promise.resolve(null) // legacy temporary sessions
+    const epoch = generation
+    if (lastProof===null || Date.now()-lastProof>60000) {
+      // Unknown/cold process: launch synchronously in the trusted click, not
+      // after a failed async HTTP call that may lose Firefox user activation.
+      openApp(launch)
+      return waitForWake(epoch)
+    }
+    return test().catch(e=>{
+      if (!offline(e)) throw e
+      // A recently verified process may have died. The caller exposes a
+      // trusted retry button if the browser rejects an asynchronous launch.
+      if (epoch!==generation || !remembered()) fail('Connection revoked')
+      openApp(launch)
+      return waitForWake(epoch)
+    })
+  }
   async function revoke() { await authorized('revoke','POST'); forgetSession();return true }
   function connection() {
     try { const s=session();return {paired:true,remembered:remembered(),seconds:Math.max(0,Math.ceil((s.expires-Date.now())/1000))} }
@@ -354,20 +399,22 @@ const CINDERBOX_USF = (function () {
     return {pending:summary(pending),run:summary(run),running:orchestrating}
   }
   const stop=()=>{stopRequested=true}
-  function forgetSession(){stop();generation++;GM_deleteValue(KEY);GM_deleteValue(GRANT)}
+  function forgetSession(){stop();lastProof=null;generation++;GM_deleteValue(KEY);GM_deleteValue(GRANT)}
   function forgetPending(){if(orchestrating)fail('A Cinderbox run is already active');GM_deleteValue(BATCH_KEY)}
   const safeError=e=>{
     const message=e instanceof Error?e.message:''
-    return /^(Local HTTP [0-9]{3}|Local connection (failed|timed out|aborted)|Unexpected endpoint|Invalid response|No live session; start a fresh test in Cinderbox|Invalid proof|Revocation not confirmed|Unexpected local service|Code must be exactly 9 digits|Invalid pairing response|Connection revoked|Invalid Stardew Valley batch \(1–500 unique exact files\)|Only a Stardew Valley list can be registered|Invalid batch acknowledgement|Another batch is pending; resume it first|No pending batch|Invalid saved batch|Invalid orchestration acknowledgement|Resolver unavailable|Choose 1–4 native jobs|No active batch snapshot; start the registered batch first|Invalid batch management (input|acknowledgement)|A Cinderbox run is already active)$/.test(message)?message:'Local request unavailable'
+    return /^(Local HTTP [0-9]{3}|Local connection (failed|timed out|aborted)|Unexpected endpoint|Invalid response|No live session; start a fresh test in Cinderbox|Invalid proof|Revocation not confirmed|Unexpected local service|Code must be exactly 9 digits|Invalid pairing response|Connection revoked|Cinderbox launch unavailable|Cinderbox did not connect; open the app and return to Nexus|Invalid Stardew Valley batch \(1–500 unique exact files\)|Only a Stardew Valley list can be registered|Invalid batch acknowledgement|Another batch is pending; resume it first|No pending batch|Invalid saved batch|Invalid orchestration acknowledgement|Resolver unavailable|Choose 1–4 native jobs|No active batch snapshot; start the registered batch first|Invalid batch management (input|acknowledgement)|A Cinderbox run is already active)$/.test(message)?message:'Local request unavailable'
   }
-  return Object.freeze({pair,test,revoke,connection,saved,registerSelection,resumeBatch,startDownloads,status,control,stop,forgetSession,forgetPending,safeError})
+  return Object.freeze({pair,test,openApp,prepareConnection,revoke,connection,saved,registerSelection,resumeBatch,startDownloads,status,control,stop,forgetSession,forgetPending,safeError})
 })()
 
 /* NexusBatchDownloadX USF08 first-party Cinderbox panel; GPL-3.0-or-later. */
 const CINDERBOX_PANEL = (() => {
   'use strict'
   const api = CINDERBOX_USF, SLOT_KEY = 'CinderboxUSF08SlotsV1'
-  let current = null, busy = false, starting = false, lastProgress = null, message = ''
+  let current = null, busy = false, starting = false, startGeneration = 0, lastProgress = null, message = ''
+  const launch = uri => window.location.assign(uri)
+  const prepare = () => api.prepareConnection(launch)
   const slots = () => /^[1-4]$/.test(String(GM_getValue(SLOT_KEY,1))) ? Number(GM_getValue(SLOT_KEY,1)) : 1
   function setSlots(value) { if (/^[1-4]$/.test(String(value))) GM_setValue(SLOT_KEY,Number(value)) }
   const node = (tag, text='', cls='') => {
@@ -432,15 +479,16 @@ const CINDERBOX_PANEL = (() => {
     p.body.replaceChildren()
     // Native pairing secret is entered only in browser chrome, not in page DOM.
     section(p.body,'Connection')
-    p.body.append(line(conn.remembered?'Direct connection remembered · opens automatically when Cinderbox is running':conn.paired?'Paired locally · '+Math.ceil(conn.seconds/60)+' min remaining':'Not connected. Enable direct connection in Cinderbox once.'))
+    p.body.append(line(conn.remembered?'Direct connection remembered · opens Cinderbox when needed':conn.paired?'Paired locally · '+Math.ceil(conn.seconds/60)+' min remaining':'Not connected. Enable direct connection in Cinderbox once.'))
     p.body.append(group(
       button(conn.remembered?'Reconnect':'Pair once & test','pair',()=>{
-        if (conn.remembered) return action(api.test,r=>'Connection authenticated · reply #'+r.pings)
+        if (conn.remembered) return action(async()=>{return (await prepare())??api.test()},r=>'Connection authenticated · reply #'+r.pings)
         const code=window.prompt('Enter the 9-digit one-time code shown in Cinderbox. The code is not stored in this page.')
         if(code===null)return
         action(()=>api.pair(code),r=>'Connection authenticated · reply #'+r.pings)
       },{kind:'primary',disabled:busy||activeRun}),
-      button('Test connection','test',()=>action(api.test,r=>'Connection authenticated · reply #'+r.pings),{disabled:!connected||busy}),
+      button('Test connection','test',()=>action(async()=>{return (await prepare())??api.test()},r=>'Connection authenticated · reply #'+r.pings),{disabled:!connected||busy}),
+      button('Open Cinderbox','open-app',()=>{try{api.openApp(launch);message='Return to Nexus to continue.'}catch(e){message=api.safeError(e)}renderCurrent()},{disabled:busy||activeRun}),
       button('Revoke','revoke',()=>ask(state,'Revoke browser access? Direct connection will require authorization again. Previously admitted native downloads are not cancelled.',()=>action(api.revoke,()=>{state.snapshot=null;return 'Connection revoked.'})),{disabled:!connected||busy}),
       button('Forget connection','forget-session',()=>ask(state,'Forget this browser connection? Revoke access in Cinderbox too if you want to remove native trust.',()=>{api.forgetSession();state.snapshot=null;message='Local session forgotten.';renderCurrent()}),{disabled:!connected||busy})
     ))
@@ -451,36 +499,49 @@ const CINDERBOX_PANEL = (() => {
         const frozen=context.entries()
         ask(state,'Register '+frozen.length+' exact files? No download or installation will start.',()=>{
           if(!context.canStart()){message='Stop the other download run first.';renderCurrent();return}
-          action(()=>api.registerSelection(frozen),resultMessage)
+          action(async()=>{await prepare();return api.registerSelection(frozen)},resultMessage)
         })
       },{disabled:blocked||!connected||!entries.length,kind:'primary'}),
-      button('Resume registration','resume-registration',()=>action(api.resumeBatch,resultMessage),{disabled:blocked||!connected||!saved.pending}),
+      button('Resume registration','resume-registration',()=>action(async()=>{await prepare();return api.resumeBatch()},resultMessage),{disabled:blocked||!connected||!saved.pending}),
       button('Forget pending snapshot','forget-pending',()=>ask(state,'Forget the pending browser snapshot? Native registration remains.',()=>action(()=>{api.forgetPending();return true},()=> 'Pending browser snapshot forgotten.')),{disabled:blocked||!saved.pending})
     ))
     if(saved.pending)p.body.append(line('Pending registration: '+saved.pending.id.slice(0,12)+'… · '+saved.pending.total+' files'))
     const slotRow=node('div','','nbd-cb-slots')
     slotRow.append(node('label','Maximum in-flight native jobs'),slotsSelect())
     p.body.append(slotRow,line('Native archive transfers remain serial. Every archive requires approval in Cinderbox.'))
+    function begin(registerFirst) {
+      const frozen=context.entries(), limit=slots()
+      const verb=registerFirst?'Register and download ':'Start '
+      ask(state,verb+frozen.length+' exact files with '+limit+' in-flight native jobs? Every archive still needs approval.',()=>{
+        if(starting||busy||!context.canStart()){message='Stop the other download run first.';renderCurrent();return}
+        const attempt=++startGeneration
+        starting=true;lastProgress=null;state.snapshot=null;state.offset=0;message='Connecting to Cinderbox…';renderCurrent()
+        let connection
+        try {connection=prepare()} catch(e){connection=Promise.reject(e)}
+        Promise.resolve(connection).then(async()=>{
+          if(attempt!==startGeneration)return null
+          if(!context.canStart())throw new Error('A Cinderbox run is already active')
+          if(registerFirst)await api.registerSelection(frozen)
+          if(attempt!==startGeneration)return null
+          if(!context.canStart())throw new Error('A Cinderbox run is already active')
+          message='Starting native handoffs…';renderCurrent()
+          return context.start(frozen,limit,r=>{lastProgress=r;renderCurrent()})
+        }).then(r=>{if(r)message='Batch '+r.state.toLowerCase()+'. Refresh native status for installation outcomes.'})
+          .catch(e=>{message=api.safeError(e)+'. Inspect native state before repeating.'})
+          .finally(()=>{starting=false;renderCurrent()})
+      })
+    }
     p.body.append(group(
-      button('Start registered downloads','start',()=>{
-        const frozen=context.entries(), limit=slots()
-        ask(state,'Start '+frozen.length+' registered files with '+limit+' in-flight native jobs? Every archive still needs approval.',()=>{
-          if(starting||busy||!context.canStart()){message='Stop the other download run first.';renderCurrent();return}
-          starting=true;lastProgress=null;state.snapshot=null;state.offset=0;message='Starting native handoffs…';renderCurrent()
-          Promise.resolve().then(()=>context.start(frozen,limit,r=>{lastProgress=r;renderCurrent()}))
-            .then(r=>{if(r)message='Batch '+r.state.toLowerCase()+'. Refresh native status for installation outcomes.'})
-            .catch(e=>{message=api.safeError(e)+'. Inspect native state before repeating.'})
-            .finally(()=>{starting=false;renderCurrent()})
-        })
-      },{kind:'primary',disabled:blocked||!connected||!entries.length}),
-      button('Stop requesting links','stop',()=>{api.stop();message='Stopping new link requests; admitted transfers continue.';renderCurrent()},{kind:'danger',disabled:!activeRun})
+      button('Download with Cinderbox','download',()=>begin(true),{kind:'primary',disabled:blocked||!connected||!entries.length}),
+      button('Start registered downloads','start',()=>begin(false),{disabled:blocked||!connected||!entries.length}),
+      button('Stop requesting links','stop',()=>{startGeneration++;api.stop();message='Stopping new link requests; admitted transfers continue.';renderCurrent()},{kind:'danger',disabled:!activeRun})
     ))
     if(lastProgress)p.body.append(line(lastProgress.state+' · '+lastProgress.review+' awaiting review · '+lastProgress.active+' in flight · '+lastProgress.blocked+' blocked','nbd-note'))
     section(p.body,'Native batch')
     if(saved.run)p.body.append(line('Batch '+saved.run.id.slice(0,12)+'… · '+saved.run.total+' files'))
     else p.body.append(line('Start a registered batch to view its native status.'))
     p.body.append(group(button('Refresh status','refresh',()=>action(async()=>{
-      const result=await api.status(state.offset);state.snapshot=result;return result
+      await prepare();const result=await api.status(state.offset);state.snapshot=result;return result
     },()=> 'Native status refreshed.'),{disabled:busy||!connected||!saved.run})))
     // If this page belongs to a previous run, never present its controls.
     const snapshot=state.snapshot?.batch===saved.run?.id?state.snapshot:null
@@ -490,7 +551,7 @@ const CINDERBOX_PANEL = (() => {
       const doControl=(name,index)=>ask(state,
         name==='CANCEL_PENDING'?'Cancel only unallocated files? Admitted jobs and reviews remain.':
         name.replaceAll('_',' ').toLowerCase()+(name.endsWith('BATCH')?' handoffs for this batch?':' for '+snapshot.rows.find(x=>x.index===index)?.item+'?'),
-        ()=>action(async()=>{const result=await api.control(snapshot,name,index);state.snapshot=result;return result},
+        ()=>action(async()=>{await prepare();const result=await api.control(snapshot,name,index);state.snapshot=result;return result},
           r=>r.requested?'Native transfer action requested; refresh to verify.':'Batch state saved.'))
       p.body.append(group(
         button(snapshot.paused?'Resume handoffs':'Pause handoffs','pause-batch',()=>doControl(snapshot.paused?'RESUME_BATCH':'PAUSE_BATCH',0),{disabled:busy||!connected}),
@@ -515,7 +576,7 @@ const CINDERBOX_PANEL = (() => {
         if(controls.length)item.append(group(...controls))
         p.body.append(item)
       }
-      const page=(offset)=>action(async()=>{const result=await api.status(offset);state.offset=offset;state.snapshot=result;return result},()=> 'Native status refreshed.')
+      const page=(offset)=>action(async()=>{await prepare();const result=await api.status(offset);state.offset=offset;state.snapshot=result;return result},()=> 'Native status refreshed.')
       p.body.append(group(
         button('Previous','prev',()=>page(Math.max(0,state.offset-20)),{disabled:busy||state.offset===0||!connected}),
         line((state.offset+1)+'–'+Math.min(state.offset+20,snapshot.total)+' / '+snapshot.total),
@@ -544,6 +605,9 @@ const CINDERBOX_PANEL = (() => {
     current={panel,context,offset:0,snapshot:null,confirmation:null}
     panel.body.classList.add('nbd-cb')
     render(current)
+    // Explicit panel opening may check an already remembered connection;
+    // no launch, mutation, or pairing occurs during this read-only preflight.
+    if(api.connection().remembered)api.test().catch(()=>{})
   }
   return Object.freeze({mount,slots,setSlots})
 })()
