@@ -9,7 +9,7 @@ header, end, body = source.partition(b"// ==/UserScript==")
 assert end and b"// @license     GPL-3.0-or-later" in header
 replacements = {
     b"// @name        Nexus Batch Download (Listing Pages)": b"// @name        Nexus Batch Download X",
-    b"// @version     2.6.0": b"// @version     2.6.0.1",
+    b"// @version     2.6.0": b"// @version     2.6.0.8",
     b"// @namespace   NexusBatchDownload": b"// @namespace   https://github.com/Mikeyphw/NexusBatchDownloadX",
 }
 for a, b in replacements.items():
@@ -18,10 +18,93 @@ for a, b in replacements.items():
 header = b"\n".join(line for line in header.split(b"\n")
                     if not line.startswith((b"// @downloadURL", b"// @updateURL")))
 header += b"// @grant       GM_deleteValue\n// @connect     127.0.0.1\n// @downloadURL none\n// @updateURL   none\n"
-built = header + end + body + b"\n" + (root / "src/cinderbox-probe.js").read_bytes()
+# Exact source-bound hooks. Cinderbox stays in the private userscript scope.
+hooks = {
+    b"    async function startRun(keys, opts = {}) {":
+        b"""    let cinderboxBatchActive = false
+    const cinderboxEntries = () => [...bucket.values()].map(e => ({ mod: { ...e.mod }, file: { ...e.file }, gameId: e.gameId }))
+    const canStartCinderbox = () => !run.active && !run.starting && !cinderboxBatchActive && !otherTabRunning()
+    async function startCinderboxBatch(entries, slots, progress) {
+      if (!canStartCinderbox()) throw new Error('A Cinderbox run is already active')
+      cinderboxBatchActive = true
+      touchLock()
+      const heartbeat = setInterval(() => {
+        if (otherTabRunning()) CINDERBOX_USF.stop()
+        else touchLock()
+      }, 5000)
+      try {
+        return await CINDERBOX_USF.startDownloads(entries, entry => {
+          if (otherTabRunning()) { CINDERBOX_USF.stop(); return {error:'stopped'} }
+          return resolveDownloadUrl(entry, { nxm: true })
+        }, slots, progress)
+      } finally { clearInterval(heartbeat); releaseLock(); cinderboxBatchActive = false; emit('run') }
+    }
+    function openCinderbox() {
+      const p = openPanel({kind:'cinderbox', title:'Cinderbox', variant:'dialog'})
+      CINDERBOX_PANEL.mount(p, {entries:cinderboxEntries,canStart:canStartCinderbox,start:startCinderboxBatch,close:()=>closePanel()})
+    }
+    async function startRun(keys, opts = {}) {
+      if (cinderboxBatchActive) return toast('Stop Cinderbox link requests before starting another download run.')""",
+    b"        if (run.active) releaseLock()":
+        b"        if (cinderboxBatchActive) CINDERBOX_USF.stop()\n        if (run.active || cinderboxBatchActive) releaseLock()",
+    b"if (run.active && cfg.WarnOnLeave && Date.now() > quietLeaveUntil)":
+        b"if ((run.active || cinderboxBatchActive) && cfg.WarnOnLeave && Date.now() > quietLeaveUntil)",
+    b'            <button class="nbd-icon" data-act="settings" title="Settings" aria-label="Settings">${ICON.gear}</button>':
+        b'            <button type="button" class="nbd-icon nbd-cb-tool" data-act="cinderbox" title="Cinderbox" aria-label="Cinderbox">${ICON.box}<span>Cinderbox</span></button>\n'
+        b'            <button class="nbd-icon" data-act="settings" title="Settings" aria-label="Settings">${ICON.gear}</button>',
+    b"""        case 'settings':
+          openSettings()
+          break""":
+        b"""        case 'cinderbox':
+          if (e.isTrusted) openCinderbox()
+          break
+        case 'settings':
+          openSettings()
+          break""",
+    b"""          <div class="nbd-section-title">Saved files</div>
+          ${libraryFields()""":
+        b"""          <div class="nbd-section-title">Cinderbox</div>
+          <div class="nbd-data-row"><div class="nbd-field-text">Native mod manager<div class="nbd-field-hint">Pair, register, start and manage Stardew Valley batches.</div></div><button class="nbd-btn nbd-ghost" data-act="cb-open">Open Cinderbox</button></div>
+          <div class="nbd-field"><div class="nbd-field-text"><label for="nbd-cb-default-slots">Native in-flight jobs</label><div class="nbd-field-hint">The native archive transfer worker remains serial.</div></div><select id="nbd-cb-default-slots" aria-label="Native in-flight jobs">${[1,2,3,4].map(v=>'<option value="'+v+'"'+(CINDERBOX_PANEL.slots()===v?' selected':'')+'>'+v+'</option>').join('')}</select></div>
+          <div class="nbd-section-title">Saved files</div>
+          ${libraryFields()""",
+    b"      p.body.addEventListener('change', onEdit)":
+        b"""      p.body.addEventListener('change', e=>{
+        if(e.isTrusted && e.target.id==='nbd-cb-default-slots') { CINDERBOX_PANEL.setSlots(e.target.value);flashSaved() }
+      })
+      p.body.addEventListener('change', onEdit)""",
+    b"""        else if (b.dataset.act === 'd-export') exportList()""":
+        b"""        else if (b.dataset.act === 'cb-open') { if(e.isTrusted) openCinderbox() }
+        else if (b.dataset.act === 'd-export') exportList()""",
+    b"            cfg = sanitizeConfig({ ...DEFAULTS })":
+        b"            CINDERBOX_PANEL.setSlots(1)\n            cfg = sanitizeConfig({ ...DEFAULTS })",
+    b"        GM_registerMenuCommand('Open download list', () => openList())":
+        b"        GM_registerMenuCommand('Open download list', () => openList())\n        GM_registerMenuCommand('Cinderbox', () => openCinderbox())",
+    b"          toggleMenu(p, b, [\n            {\n              label: 'Copy as text',":
+        b"          toggleMenu(p, b, [\n            { label: 'Open Cinderbox', icon: ICON.box, fn: () => openCinderbox() },\n            {\n              label: 'Copy as text',",
+    b"    @media (prefers-reduced-motion:reduce){.nbd-ui,.nbd-ui *{animation:none!important;transition:none!important}}":
+        b"""    .nbd-cb-tool{display:inline-flex;align-items:center;gap:4px;width:auto;padding:0 7px;font-size:12px;font-weight:700;color:var(--nbd-text)}
+    .nbd-cb-tool svg{flex:none}
+    .nbd-cb-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:8px 0}
+    .nbd-cb-actions .nbd-btn{white-space:normal;height:auto;min-height:34px;padding:6px 11px}
+    .nbd-cb-row{padding:12px 0;border-bottom:1px solid var(--nbd-border);overflow-wrap:anywhere}
+    .nbd-cb-row progress{display:block;width:100%;height:10px;accent-color:var(--nbd-accent);margin:8px 0}
+    .nbd-cb-slots{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:12px 0}
+    .nbd-cb-slots select{min-width:70px}
+    .nbd-cb-confirm{border:1px solid var(--nbd-accent)}
+    .nbd-cb-feedback{flex:1 1 160px;overflow-wrap:anywhere;color:var(--nbd-muted);font-size:12px}
+    @media(max-width:420px){.nbd-cb-tool{font-size:11px;padding:0 5px}.nbd-bar-statuswrap{flex:1 1 105px}}
+    @media (prefers-reduced-motion:reduce){.nbd-ui,.nbd-ui *{animation:none!important;transition:none!important}}""",
+}
+for a,b in hooks.items():
+    assert body.count(a) == 1, f"Upstream hook identity changed: {a[:100]!r}"
+    body = body.replace(a,b)
+built = (header + end + b"\n;(function () {\n'use strict'\n" +
+         (root / "src/cinderbox-probe.js").read_bytes() + b"\n" +
+         (root / "src/cinderbox-panel.js").read_bytes() + b"\n" + body + b"\n})()\n")
 out = root / "NexusBatchDownloadX.user.js"
 if "--check" in sys.argv:
     assert out.read_bytes() == built, "Generated userscript differs"
 else:
     out.write_bytes(built)
-print("Upstream SHA-256 verified; original executable body preserved; probe appended.")
+print("Upstream SHA-256 verified; exact Cinderbox UI/transport hooks applied.")
