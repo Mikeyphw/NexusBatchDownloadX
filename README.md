@@ -1,4 +1,4 @@
-# NexusBatchDownloadX (USF01–08)
+# NexusBatchDownloadX
 
 Independent GPL-3.0-or-later source fork of **Nexus Batch Download (Listing
 Pages) 2.6.0** by nanmuk, including **Nexus No Wait ++ 2.2.10** by
@@ -12,8 +12,24 @@ Baseline SHA-256:
 
 Modified 2026-12-26: independent name/namespace/version and update identity,
 plus an opt-in Cinderbox transport probe. No original download logic is changed. USF03 adds a separate registration action; USF04 adds explicitly authorized native downloads of registered exact files only. No new provider access mechanism or automatic install.
-Upstream and fork must not both be enabled. No automatic fork updates until
-a distribution channel is qualified.
+Upstream and fork must not both be enabled. Stable updates are published through GitHub Releases after CI passes.
+
+## Install and update
+
+[Install the latest stable userscript](https://github.com/Mikeyphw/NexusBatchDownloadX/releases/latest/download/NexusBatchDownloadX.user.js)
+
+Open the link in Iceraven with Tampermonkey installed. If you already use
+NexusBatchDownloadX 2.6.0.8 or earlier, accept the replacement/update once
+(without uninstalling the existing script). Its name and namespace are
+unchanged, so Tampermonkey can retain the existing script's settings and
+remembered Cinderbox authorization. Those older versions explicitly disabled
+updates, so this one-time migration is required. Enable automatic script
+updates in Tampermonkey, or use its Check for userscript updates command.
+
+The stable metadata endpoint is
+https://github.com/Mikeyphw/NexusBatchDownloadX/releases/latest/download/NexusBatchDownloadX.meta.js.
+It advertises only published releases. Do not install from a feature branch
+or from a raw main URL if you want the tested stable channel.
 
 ## Install and test
 
@@ -144,6 +160,20 @@ If Android opens Cinderbox in front of Iceraven, return to the browser if
 needed so the userscript can continue. An explicit Open Cinderbox action is
 available if the browser blocks external launch. No background service,
 new pairing code, or automatic archive installation is required.
+
+## USF11 — Stable release channel (2.6.0.9)
+
+`VERSION` is the single version source. To publish a new release, increment
+it, run `python build.py`, commit the generated userscript and metadata, and
+merge the PR after both CI jobs pass. The main-branch workflow automatically
+creates a draft versioned GitHub release, verifies its three uploaded files
+(userscript, metadata and SHA256SUMS), then publishes it as latest. It refuses
+a stale commit, a downgrade, conflicting tags or changed bytes at an already
+released version. Unchanged-version reruns verify the existing assets and
+skip; complete matching drafts can resume, but incomplete or conflicting
+drafts must be inspected before removal/retry. Prior releases are retained.
+Userscript-manager automatic updates depend on the manager's update settings.
+No Cinderbox app changes or private repo access are required.
 
 ## Development
 

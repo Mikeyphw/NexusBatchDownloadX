@@ -18,6 +18,7 @@ jobs:
       - run: node --check upstream/NexusBatchDownload-2.6.0.user.js
       - run: node --check NexusBatchDownloadX.user.js
       - run: node --test tests/*.test.js
+      - run: python -m unittest discover -s tests -p 'test_release.py'
   browser-ui:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -29,3 +30,25 @@ jobs:
       - run: npm install --no-save --ignore-scripts playwright@1.62.1
       - run: npx playwright install --with-deps chromium
       - run: node tests/ui.browser.js
+  publish-stable:
+    needs: [verify, browser-ui]
+    if: github.repository == 'Mikeyphw/NexusBatchDownloadX' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: userscript-stable-release
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify and publish stable release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/publish_release.py --commit "$GITHUB_SHA" --directory "$RUNNER_TEMP/userscript-release"
