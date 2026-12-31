@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name        Nexus Batch Download X
 // @description Batch-download Nexus mods from listings, search results, profiles and collections. Tick mods to build a list, then save them into a folder (one per mod, with pictures and a searchable page), as one zip, through your browser, or to your mod manager. Warns about missing requirements. Includes Nexus No Wait ++ for single mod pages.
-// @version     2.6.0.9
+// @version     2.6.0.10
 // @namespace   https://github.com/Mikeyphw/NexusBatchDownloadX
 // @author      Batch features: generated companion · No Wait++ module: Torkelicious (https://github.com/torkelicious/nexus-no-wait-pp)
 // @license     GPL-3.0-or-later
@@ -508,6 +508,11 @@ const CINDERBOX_PANEL = (() => {
     if(saved.pending)p.body.append(line('Pending registration: '+saved.pending.id.slice(0,12)+'… · '+saved.pending.total+' files'))
     const slotRow=node('div','','nbd-cb-slots')
     slotRow.append(node('label','Maximum in-flight native jobs'),slotsSelect())
+    if (context.exportZip) {
+      const exportable=entries.some(e=>e.mod.gameDomain==='stardewvalley')
+      p.body.append(line('Recommended: download one batch ZIP, then open or import it in Cinderbox. No pairing required.'),
+        group(button('Download ZIP for Cinderbox','export-zip',()=>context.exportZip(),{kind:'primary',disabled:busy||activeRun||!exportable||!context.canStart()})))
+    }
     p.body.append(slotRow,line('Native archive transfers remain serial. Every archive requires approval in Cinderbox.'))
     function begin(registerFirst) {
       const frozen=context.entries(), limit=slots()
@@ -3752,9 +3757,31 @@ const CINDERBOX_PANEL = (() => {
     }
     // Folder mode, at the end of a run: info page per mod, then the catalog (merged with the one already there).
     async function finishLibrary() {
-      if (run.mode !== 'folder' || !run.dir || !run.catalog.size || !(cfg.Catalog || (cfg.ModInfo && libraryOn()))) return
+      if (run.mode !== 'folder' || !run.dir || !run.catalog.size) return
       await libraryReady()
-      const recs = mergeCatalog(await readCatalog(run.dir), [...run.catalog.keys()].map(mk => catalogRecord(mk, 0)))
+      const current = [...run.catalog.keys()].map(mk => catalogRecord(mk, 0))
+      const recs = mergeCatalog(await readCatalog(run.dir), current)
+      const batch = current.filter(r=>r.game==='stardewvalley')
+      if (batch.length) {
+        try {
+          // Read existing inert catalog, retaining only known data; current paths win.
+          let previous=[]
+          try {
+            const data=JSON.parse(await (await (await run.dir.getFileHandle('cinderbox-batch.json')).getFile()).text())
+            if(data.app==='Cinderbox Companion Batch' && data.v===1 && Array.isArray(data.mods))
+              previous=data.mods.filter(r=>r.game==='stardewvalley' && Array.isArray(r.files))
+          } catch {}
+          const merged = new Map()
+          for(const r of [...previous,...batch]){
+            const key=String(r.modId)
+            const old=merged.get(key)
+            const files=new Map((old?.files||[]).map(f=>[f.savedAs,f]))
+            for(const f of r.files)files.set(f.savedAs,f)
+            merged.set(key,{...old,...r,files:[...files.values()]})
+          }
+          await writeBlob(run.dir,'cinderbox-batch.json',new Blob([cinderboxCatalog([...merged.values()])],{type:'application/json'}))
+        } catch(e){ Log.warn('Cinderbox catalog save failed',e) }
+      }
       if (cfg.ModInfo && libraryOn())
         for (const [mk, r] of run.catalog) {
           const rec = recs.find(x => x.key === mk)
@@ -3774,10 +3801,23 @@ const CINDERBOX_PANEL = (() => {
       }
     }
     // Zip mode: each part gets the info pages and a catalog for the mods inside it.
+    function cinderboxCatalog(records) {
+      // Only stable metadata and local file paths. Do not export NXM links, keys, cookies or tokens.
+      const mods = records.map(r => ({
+        game:r.game, modId:String(r.modId), name:String(r.name||'').slice(0,200),
+        author:String(r.author||'').slice(0,200), summary:String(r.summary||'').slice(0,1000),
+        text:String(r.text||'').slice(0,4000), category:String(r.category||'').slice(0,100),
+        pictures:(r.pictures||[]).slice(0,1),
+        files:r.files.map(f=>({fileId:String(f.fileId),savedAs:String(f.savedAs),version:String(f.version||'').slice(0,80)}))
+      })).filter(r=>r.files.length)
+      return JSON.stringify({app:'Cinderbox Companion Batch',v:1,mods})
+    }
     function zipExtras(items, part) {
       const mks = [...new Set(items.map(i => modKey(i.entry.mod)))].filter(mk => run.catalog.has(mk))
       const recs = mks.map(mk => catalogRecord(mk, part))
       const out = []
+      const batch = recs.filter(r => r.game === 'stardewvalley')
+      if (batch.length) out.push({ name: 'cinderbox-batch.json', bytes: cinderboxCatalog(batch) })
       if (cfg.ModInfo && libraryOn()) for (const r of recs) out.push({ name: `${r.folder}/${INFO_NAME}`, bytes: modInfoHtml(infoRecord(r, run.catalog.get(r.key))) })
       if (cfg.Catalog && recs.length) {
         out.push({ name: CATALOG_NAME, bytes: catalogHtml(recs) })
@@ -4254,7 +4294,11 @@ input{flex:1;min-width:0}#list{display:grid;grid-template-columns:repeat(auto-fi
     }
     function openCinderbox() {
       const p = openPanel({kind:'cinderbox', title:'Cinderbox', variant:'dialog'})
-      CINDERBOX_PANEL.mount(p, {entries:cinderboxEntries,canStart:canStartCinderbox,start:startCinderboxBatch,close:()=>closePanel()})
+      CINDERBOX_PANEL.mount(p, {entries:cinderboxEntries,canStart:canStartCinderbox,start:startCinderboxBatch,exportZip:()=>{
+        const keys=[...bucket.entries()].filter(([,e])=>e.mod.gameDomain==='stardewvalley').map(([k])=>k)
+        closePanel()
+        return startRun(keys,{mode:'zip'})
+      },close:()=>closePanel()})
     }
     async function startRun(keys, opts = {}) {
       if (cinderboxBatchActive) return toast('Stop Cinderbox link requests before starting another download run.')

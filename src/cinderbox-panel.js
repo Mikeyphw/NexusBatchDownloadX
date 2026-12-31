@@ -98,6 +98,11 @@ const CINDERBOX_PANEL = (() => {
     if(saved.pending)p.body.append(line('Pending registration: '+saved.pending.id.slice(0,12)+'… · '+saved.pending.total+' files'))
     const slotRow=node('div','','nbd-cb-slots')
     slotRow.append(node('label','Maximum in-flight native jobs'),slotsSelect())
+    if (context.exportZip) {
+      const exportable=entries.some(e=>e.mod.gameDomain==='stardewvalley')
+      p.body.append(line('Recommended: download one batch ZIP, then open or import it in Cinderbox. No pairing required.'),
+        group(button('Download ZIP for Cinderbox','export-zip',()=>context.exportZip(),{kind:'primary',disabled:busy||activeRun||!exportable||!context.canStart()})))
+    }
     p.body.append(slotRow,line('Native archive transfers remain serial. Every archive requires approval in Cinderbox.'))
     function begin(registerFirst) {
       const frozen=context.entries(), limit=slots()

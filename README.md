@@ -185,3 +185,14 @@ node --test tests/*.test.js
 
 Generate the installable source with `python build.py`. The build checks the
 upstream SHA-256 and applies exact, source-bound registration, orchestration and mutual-exclusion hooks; upstream download logic is unchanged. The optional cross-repository wire tests use a native test fixture. Hosted CI includes the generated script browser fixture at 1024px and 360px using Playwright Chromium; actual Iceraven/Tampermonkey requires physical acceptance.
+
+
+## CB-MOD20 — Cinderbox batch ZIP export (2.6.0.10)
+
+Open the Cinderbox panel and choose **Download ZIP for Cinderbox**. The normal
+browser transfer pipeline downloads the selected Stardew Valley files in ZIP
+parts, honoring the existing library / picture / HTML preferences. Import those
+files in Companion's Local Mods archive picker. No pairing or per-file NXM
+handoff is used for this route. Each part includes an inert cinderbox-batch.json
+catalog even when HTML and images are switched off. Existing ZIPs remain
+compatible. Catalog entries are advisory, not proof of a native download or install.
