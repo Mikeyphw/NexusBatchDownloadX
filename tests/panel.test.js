@@ -105,3 +105,37 @@ test('stop while cold wake is pending prevents registration and download dispatc
   resolveWake();await new Promise(r=>setImmediate(r))
   assert.deepEqual(f.calls.map(x=>x[0]),['pair','stop'])
 })
+
+
+test('offline ZIP export works while unpaired without native calls',async()=>{
+  const f=fixture()
+  f.options.exportZip=()=>f.calls.push(['export-zip'])
+  f.context.panel.mount(f.p,f.options)
+  assert.equal(f.get('export-zip').disabled,false)
+  assert.equal(f.get('register').disabled,true)
+  await f.click('export-zip',false)
+  assert.equal(f.calls.length,0)
+  await f.click('export-zip')
+  assert.deepEqual(f.calls,[['export-zip']])
+})
+
+test('generated ZIP extras always contain inert batch JSON with optional exports disabled',()=>{
+  const built=fs.readFileSync(__dirname+'/../NexusBatchDownloadX.user.js','utf8')
+  const start=built.indexOf('    function cinderboxCatalog(records)')
+  const end=built.indexOf('    /* Nexus mod descriptions',start)
+  assert(start>=0&&end>start)
+  const rec={game:'stardewvalley',modId:123,name:'Fixture',summary:'Test',pictures:[],
+    files:[{fileId:456,savedAs:'Fixture.zip',version:'2.0',nxm:'nxm://secret',key:'secret'}],
+    url:'https://private.invalid',token:'secret'}
+  const sandbox=vm.createContext({cfg:{Catalog:false,ModInfo:false},libraryOn:()=>false,
+    modKey:()=> 'fixture',catalogRecord:()=>rec,run:{catalog:new Map([['fixture',rec]])}})
+  vm.runInContext(built.slice(start,end)+'\nthis.extras=zipExtras',sandbox)
+  const extras=sandbox.extras([{entry:{mod:{}}}],1)
+  assert.equal(extras.length,1)
+  assert.equal(extras[0].name,'cinderbox-batch.json')
+  const catalog=JSON.parse(extras[0].bytes)
+  assert.equal(catalog.app,'Cinderbox Companion Batch')
+  assert.deepEqual(catalog.mods[0].files,[{fileId:'456',savedAs:'Fixture.zip',version:'2.0'}])
+  assert(!extras[0].bytes.includes('secret'))
+  assert(!extras[0].bytes.includes('private.invalid'))
+})
