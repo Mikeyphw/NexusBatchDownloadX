@@ -33,33 +33,34 @@ class FakeGitHub:
             tag = endpoint.rsplit("/", 1)[1]
             return ([{"ref": "refs/tags/" + tag, "object": {"sha": self.tag, "type": "commit"}}]
                     if self.tag else [])
+        if endpoint == f"repos/{REPO}/releases" and "POST" in args:
+            self.commands.append(("release", "create"))
+            tag = next(x.split("=",1)[1] for x in args if x.startswith("tag_name="))
+            release = {"tag_name": tag, "draft": True, "prerelease": False,
+                       "target_commitish": SHA, "id": 1, "assets": []}
+            self.releases.append(release)
+            if self.move_main:
+                self.head = OTHER
+            return {**release, "assets": []}
+        if endpoint.startswith("https://uploads.github.com/"):
+            data = Path(args[args.index("--input")+1]).read_bytes()
+            name = endpoint.split("name=")[1]
+            i = len(self.asset_bytes)
+            self.asset_bytes[i] = data + b"bad" if self.corrupt and i == 0 else data
+            asset = {"name": name, "size": len(data), "id": i}
+            self.releases[0]["assets"].append(asset)
+            return asset
+        if endpoint.endswith("/releases/1"):
+            if "PATCH" in args:
+                self.commands.append(("release", "edit"))
+                self.releases[0]["draft"] = False
+                self.tag = SHA
+                self.latest = self.releases[0]
+            return self.releases[0].copy()
         raise AssertionError(endpoint)
 
     def asset(self, asset_id):
         return self.asset_bytes[asset_id]
-
-    def run(self, *args):
-        self.commands.append(args)
-        if args[:2] == ("release", "create"):
-            tag = args[2]
-            assert "--draft" in args and args[args.index("--target") + 1] == SHA
-            assets = []
-            for i, raw in enumerate(args[3:args.index("--repo")]):
-                path = Path(raw)
-                data = path.read_bytes()
-                self.asset_bytes[i] = data + b"bad" if self.corrupt and i == 0 else data
-                assets.append({"name": path.name, "size": len(data), "id": i})
-            self.releases.append({"tag_name": tag, "draft": True, "prerelease": False,
-                                  "target_commitish": SHA, "id": 1, "assets": assets})
-            if self.move_main:
-                self.head = OTHER
-        elif args[:2] == ("release", "edit"):
-            assert "--draft=false" in args and "--latest" in args
-            self.releases[0]["draft"] = False
-            self.tag = SHA
-            self.latest = self.releases[0]
-        else:
-            raise AssertionError(args)
 
 
 class ReleaseTest(unittest.TestCase):
@@ -87,9 +88,26 @@ class ReleaseTest(unittest.TestCase):
         self.publish()
         self.assertEqual(len(self.gh.commands), 2)
 
+    def test_partial_draft_upload_continues_by_id_without_recreating(self):
+        tag = "v" + self.version
+        self.gh.asset_bytes[0] = self.files[SCRIPT]
+        self.gh.releases = [{"tag_name": tag, "draft": True, "prerelease": False,
+                             "target_commitish": SHA, "id": 1,
+                             "assets": [{"name": SCRIPT, "size": len(self.files[SCRIPT]), "id": 0}]}]
+        self.publish()
+        self.assertEqual([c[1] for c in self.gh.commands], ["edit"])
+        self.assertEqual(len(self.gh.latest["assets"]), 3)
+
+    def test_other_commit_draft_is_not_adopted(self):
+        self.gh.releases = [{"tag_name": "v" + self.version, "draft": True,
+                             "prerelease": False, "target_commitish": OTHER, "id": 1, "assets": []}]
+        with self.assertRaisesRegex(RuntimeError, "different commit"):
+            self.publish()
+        self.assertEqual(self.gh.commands, [])
+
     def test_corrupt_asset_does_not_publish(self):
         self.gh.corrupt = True
-        with self.assertRaisesRegex(RuntimeError, "asset bytes differ"):
+        with self.assertRaisesRegex(RuntimeError, "[Aa]sset bytes differ"):
             self.publish()
         self.assertTrue(self.gh.releases[0]["draft"])
         self.assertEqual(len(self.gh.commands), 1)
@@ -125,7 +143,7 @@ class ReleaseTest(unittest.TestCase):
     def test_same_version_changed_bytes_refused(self):
         self.publish()
         self.gh.asset_bytes[0] += b"bad"
-        with self.assertRaisesRegex(RuntimeError, "asset bytes differ"):
+        with self.assertRaisesRegex(RuntimeError, "[Aa]sset bytes differ"):
             self.publish()
         self.assertEqual(len(self.gh.commands), 2)
 

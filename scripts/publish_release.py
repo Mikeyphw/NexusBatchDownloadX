@@ -5,6 +5,8 @@ import hashlib
 import json
 import re
 import subprocess
+import time
+from urllib.parse import quote
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -116,19 +118,48 @@ def publish(gh, sha, directory, root=ROOT):
         directory.mkdir(parents=True, exist_ok=True)
         for name, data in files.items():
             (directory / name).write_bytes(data)
-        gh.run("release", "create", tag, *(str(directory / name) for name in files),
-               "--repo", REPO, "--target", sha, "--draft",
-               "--title", f"NexusBatchDownloadX {version}",
-               "--notes", f"Stable CI-qualified userscript {version}. Source: {sha}.")
-        drafts = [r for page in gh.api(f"repos/{REPO}/releases?per_page=100", "--paginate", "--slurp")
-                  for r in page if r["tag_name"] == tag]
-        require(len(drafts) == 1, "Draft not found uniquely")
-        release = drafts[0]
-        require(release["draft"] and not release["prerelease"] and release["target_commitish"] == sha,
+        # REST creation returns the immutable release ID. Drafts are not always
+        # immediately visible through the paginated release listing.
+        release = gh.api(f"repos/{REPO}/releases", "--method", "POST",
+                         "-f", f"tag_name={tag}", "-f", f"target_commitish={sha}",
+                         "-F", "draft=true", "-F", "prerelease=false",
+                         "-f", f"name=NexusBatchDownloadX {version}",
+                         "-f", f"body=Stable CI-qualified userscript {version}. Source: {sha}.")
+        require(release["draft"] and not release["prerelease"] and
+                release["tag_name"] == tag and release["target_commitish"] == sha,
                 "New release draft identity differs")
+    release_id = release["id"]
+    require(type(release_id) is int and release_id > 0, "Invalid release ID")
+    # Recover only missing assets on an exact same-commit draft. Never overwrite
+    # an existing asset, blindly delete a draft, or adopt a different source.
+    directory.mkdir(parents=True, exist_ok=True)
+    existing = release["assets"]
+    require(len({a["name"] for a in existing}) == len(existing) and
+            all(a["name"] in files for a in existing), "Unexpected draft assets")
+    for asset in existing:
+        expected = files[asset["name"]]
+        require(asset["size"] == len(expected) and gh.asset(asset["id"]) == expected,
+                "Release asset bytes differ: " + asset["name"])
+    for name, data in files.items():
+        if name in {a["name"] for a in existing}:
+            continue
+        target = directory / name
+        target.write_bytes(data)
+        uploaded = gh.api(f"https://uploads.github.com/repos/{REPO}/releases/{release_id}/assets?name={quote(name)}",
+                          "--method", "POST", "-H", "Content-Type: application/octet-stream", "--input", str(target))
+        require(uploaded["name"] == name and uploaded["size"] == len(data) and
+                gh.asset(uploaded["id"]) == data, "Uploaded asset bytes differ: " + name)
+    for attempt in range(6):
+        release = gh.api(f"repos/{REPO}/releases/{release_id}")
+        require(release["id"] == release_id and release["draft"] and not release["prerelease"] and
+                release["tag_name"] == tag and release["target_commitish"] == sha, "Draft identity changed")
+        if len(release["assets"]) == len(files):
+            break
+        time.sleep(1 << attempt)
     verify_assets(gh, release, files)
     require(head() == sha and tag_sha() in (None, sha), "Main or tag changed; draft left unpublished")
-    gh.run("release", "edit", tag, "--repo", REPO, "--draft=false", "--latest")
+    gh.api(f"repos/{REPO}/releases/{release_id}", "--method", "PATCH",
+           "-F", "draft=false", "-f", "make_latest=true")
     published = gh.api(f"repos/{REPO}/releases/latest")
     require(published["id"] == release["id"] and published["tag_name"] == tag and tag_sha() == sha,
             "Published release identity differs")
