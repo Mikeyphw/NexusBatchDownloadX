@@ -102,6 +102,62 @@ hooks = {
     @media(max-width:420px){.nbd-cb-tool{font-size:11px;padding:0 5px}.nbd-bar-statuswrap{flex:1 1 105px}}
     @media (prefers-reduced-motion:reduce){.nbd-ui,.nbd-ui *{animation:none!important;transition:none!important}}""",
 }
+# CB-MOD20: export an inert machine-readable catalog even when optional HTML/pictures are disabled.
+hooks.update({
+    b"      const out = []\n      if (cfg.ModInfo && libraryOn()) for (const r of recs)":
+        b"""      const out = []
+      const batch = recs.filter(r => r.game === 'stardewvalley')
+      if (batch.length) out.push({ name: 'cinderbox-batch.json', bytes: cinderboxCatalog(batch) })
+      if (cfg.ModInfo && libraryOn()) for (const r of recs)""",
+    b"    function zipExtras(items, part) {":
+        b"""    function cinderboxCatalog(records) {
+      // Only stable metadata and local file paths. Do not export NXM links, keys, cookies or tokens.
+      const mods = records.map(r => ({
+        game:r.game, modId:String(r.modId), name:String(r.name||'').slice(0,200),
+        author:String(r.author||'').slice(0,200), summary:String(r.summary||'').slice(0,1000),
+        text:String(r.text||'').slice(0,4000), category:String(r.category||'').slice(0,100),
+        pictures:(r.pictures||[]).slice(0,1),
+        files:r.files.map(f=>({fileId:String(f.fileId),savedAs:String(f.savedAs),version:String(f.version||'').slice(0,80)}))
+      })).filter(r=>r.files.length)
+      return JSON.stringify({app:'Cinderbox Companion Batch',v:1,mods})
+    }
+    function zipExtras(items, part) {""",
+    b"      if (run.mode !== 'folder' || !run.dir || !run.catalog.size || !(cfg.Catalog || (cfg.ModInfo && libraryOn()))) return":
+        b"      if (run.mode !== 'folder' || !run.dir || !run.catalog.size) return",
+    b"      const recs = mergeCatalog(await readCatalog(run.dir), [...run.catalog.keys()].map(mk => catalogRecord(mk, 0)))":
+        b"""      const current = [...run.catalog.keys()].map(mk => catalogRecord(mk, 0))
+      const recs = mergeCatalog(await readCatalog(run.dir), current)
+      const batch = current.filter(r=>r.game==='stardewvalley')
+      if (batch.length) {
+        try {
+          // Read existing inert catalog, retaining only known data; current paths win.
+          let previous=[]
+          try {
+            const data=JSON.parse(await (await (await run.dir.getFileHandle('cinderbox-batch.json')).getFile()).text())
+            if(data.app==='Cinderbox Companion Batch' && data.v===1 && Array.isArray(data.mods))
+              previous=data.mods.filter(r=>r.game==='stardewvalley' && Array.isArray(r.files))
+          } catch {}
+          const merged = new Map()
+          for(const r of [...previous,...batch]){
+            const key=String(r.modId)
+            const old=merged.get(key)
+            const files=new Map((old?.files||[]).map(f=>[f.savedAs,f]))
+            for(const f of r.files)files.set(f.savedAs,f)
+            merged.set(key,{...old,...r,files:[...files.values()]})
+          }
+          await writeBlob(run.dir,'cinderbox-batch.json',new Blob([cinderboxCatalog([...merged.values()])],{type:'application/json'}))
+        } catch(e){ Log.warn('Cinderbox catalog save failed',e) }
+      }""",
+})
+# Extend the existing exact start-panel hook rather than mutating the pinned upstream.
+key=b"    async function startRun(keys, opts = {}) {"
+hooks[key]=hooks[key].replace(
+    b"canStart:canStartCinderbox,start:startCinderboxBatch,close:()=>closePanel()",
+    b"""canStart:canStartCinderbox,start:startCinderboxBatch,exportZip:()=>{
+        const keys=[...bucket.entries()].filter(([,e])=>e.mod.gameDomain==='stardewvalley').map(([k])=>k)
+        closePanel()
+        return startRun(keys,{mode:'zip'})
+      },close:()=>closePanel()""")
 for a,b in hooks.items():
     assert body.count(a) == 1, f"Upstream hook identity changed: {a[:100]!r}"
     body = body.replace(a,b)

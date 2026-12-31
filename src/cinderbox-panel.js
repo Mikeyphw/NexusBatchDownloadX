@@ -67,8 +67,13 @@ const CINDERBOX_PANEL = (() => {
     if(state.snapshot && state.snapshot.batch!==saved.run?.id){state.snapshot=null;state.offset=0}
     if(saved.run && state.offset>=saved.run.total)state.offset=0
     p.body.replaceChildren()
+    if (context.exportZip) {
+      const exportable=entries.some(e=>e.mod.gameDomain==='stardewvalley')
+      p.body.append(line('Download the selected mods together, then import the ZIP or ZIP parts in Cinderbox. No pairing required.'),
+        group(button('Download ZIP for Cinderbox','export-zip',()=>context.exportZip(),{kind:'primary',disabled:busy||activeRun||!exportable||!context.canStart()})))
+    }
     // Native pairing secret is entered only in browser chrome, not in page DOM.
-    section(p.body,'Connection')
+    section(p.body,'Optional direct connection')
     p.body.append(line(conn.remembered?'Direct connection remembered · opens Cinderbox when needed':conn.paired?'Paired locally · '+Math.ceil(conn.seconds/60)+' min remaining':'Not connected. Enable direct connection in Cinderbox once.'))
     p.body.append(group(
       button(conn.remembered?'Reconnect':'Pair once & test','pair',()=>{
